@@ -10,18 +10,17 @@
 #   # On a fresh EC2 instance (plain Ubuntu 22.04):
 #   bash scripts/deploy-aws.sh
 #
-#   # Update/redeploy on an already-configured instance:
-#   bash scripts/deploy-aws.sh --update
+#   # Update/redeploy on an already-configured instance — the same command:
+#   bash /opt/ai-avatar-system/scripts/deploy-aws.sh
+#
+# An existing installation is always updated in place. Its .env.prod, uploads
+# and model weights are never deleted. (--update is still accepted, and no
+# longer changes anything.)
 # ============================================================
 set -e
 
 REPO_URL="https://github.com/PunithVT/ai-avatar-system.git"
 APP_DIR="/opt/ai-avatar-system"
-UPDATE_MODE=false
-
-for arg in "$@"; do
-  [ "$arg" = "--update" ] && UPDATE_MODE=true
-done
 
 echo "========================================"
 echo " AI Avatar System — AWS GPU Deployment"
@@ -61,24 +60,51 @@ docker run --rm --gpus all nvidia/cuda:11.8.0-base-ubuntu22.04 nvidia-smi --quer
   || { echo "ERROR: GPU not accessible in Docker. Check your instance type has a GPU."; exit 1; }
 
 # ── 3. Clone or update the repo ──────────────────────────────────────────────
-if [ "$UPDATE_MODE" = true ] && [ -d "$APP_DIR" ]; then
-  echo "[3/6] Updating repo..."
+# $APP_DIR also holds what git does not: .env.prod, uploaded avatars and the
+# model weights. So nothing in it is ever removed. Cloning used to start with
+# `rm -rf`, and running this script twice without --update wiped a live server.
+if [ -e "$APP_DIR/.git" ]; then
+  echo "[3/6] Updating repo in $APP_DIR..."
   cd "$APP_DIR"
-  git pull origin main
+  git pull --ff-only origin main || {
+    echo ""
+    echo "ERROR: could not update $APP_DIR (see git's message above). Nothing was changed."
+    echo "  If it mentions local changes or diverging branches, look at them with:"
+    echo "    cd $APP_DIR && git status"
+    echo "  then commit or undo them and run this script again."
+    exit 1
+  }
+elif [ -e "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR")" ]; then
+  echo "ERROR: $APP_DIR exists but is not a git checkout, so it cannot be updated,"
+  echo "  and it is not empty, so it will not be overwritten."
+  echo "  Move it out of the way and run this script again."
+  exit 1
 else
   echo "[3/6] Cloning repo to $APP_DIR..."
-  rm -rf "$APP_DIR"
   git clone "$REPO_URL" "$APP_DIR"
   cd "$APP_DIR"
 fi
 
 # ── 4. Set up environment file ───────────────────────────────────────────────
 echo "[4/6] Environment setup..."
+NEW_ENV=false
 if [ ! -f "$APP_DIR/.env.prod" ]; then
+  NEW_ENV=true
   cp "$APP_DIR/.env.prod.example" "$APP_DIR/.env.prod"
+  chmod 600 "$APP_DIR/.env.prod"  # it is about to hold secrets
+fi
+# On every run, not only the first: servers set up by earlier versions may
+# still sign logins with the placeholder printed in .env.prod.example, which
+# the app now refuses to start with. Real keys are left alone.
+bash "$APP_DIR/scripts/generate_secrets.sh" "$APP_DIR/.env.prod"
+if [ "$NEW_ENV" = true ]; then
   echo ""
-  echo "  !! ACTION REQUIRED: Edit $APP_DIR/.env.prod with your API keys and settings"
-  echo "  Then re-run: bash scripts/deploy-aws.sh --update"
+  echo "  !! ACTION REQUIRED: edit $APP_DIR/.env.prod and set at least"
+  echo "       ANTHROPIC_API_KEY  (or OPENAI_API_KEY with LLM_PROVIDER=openai)"
+  echo "       DATABASE_PASSWORD  (letters and digits; choose it before the first start)"
+  echo "       BACKEND_URL, FRONTEND_URL and CORS_ORIGINS  (your https:// address)"
+  echo "     The signing keys have been generated for you."
+  echo "  Then run: bash $APP_DIR/scripts/deploy-aws.sh"
   echo ""
   exit 0
 fi
@@ -102,6 +128,9 @@ cd "$APP_DIR"
 # password, whatever .env.prod said.
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml build --no-cache
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
+# nginx.conf is mounted into the container, so `up` sees nothing to do when it
+# changes, and nginx would go on serving with the old one after an update.
+docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart nginx
 
 # ── Done ─────────────────────────────────────────────────────────────────────
 echo ""
