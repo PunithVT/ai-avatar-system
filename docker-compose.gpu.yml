@@ -1,0 +1,33 @@
+# Development on a machine with an NVIDIA GPU (driver and NVIDIA Container
+# Toolkit installed). Optional: without it the stack runs on the CPU.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.gpu.yml up -d
+#
+# All three files are named because -f switches off the automatic loading of
+# docker-compose.override.yml. To make this the default for every command,
+# start.sh included, put this in .env instead (Windows: ";" between the names):
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.gpu.yml
+#
+# Kept out of the base file because Docker refuses to create a container that
+# reserves a GPU the machine does not have. Production does not need this file:
+# docker-compose.prod.yml reserves the GPU itself.
+
+services:
+  backend:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  celery-worker:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

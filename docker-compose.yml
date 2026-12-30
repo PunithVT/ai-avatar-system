@@ -1,9 +1,11 @@
-# Base stack. Safe to run as-is: nothing here publishes an application or
-# database port, and no source directory is mounted into a container.
+# Base stack, always combined with one of the files below. Nothing here
+# publishes an application or database port, mounts a source directory, needs a
+# GPU, or names an env file — each environment's own file adds what it needs.
 #
 #   Development   docker compose up -d
 #                 (docker-compose.override.yml is picked up automatically and
-#                 adds localhost ports plus the backend source mount)
+#                 adds .env, localhost ports and the backend source mount)
+#   ...on a GPU   docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.gpu.yml up -d
 #   Production    docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # Dev-only conveniences used to live in THIS file, with the production file
@@ -66,15 +68,13 @@ services:
     # and never hit the app's own rate limiter either.
     expose:
       - "8000"
-    # Everything from .env, the way docker-compose.prod.yml already does it.
-    # This used to be an explicit allowlist of 13 keys, which silently dropped
-    # 56 of the 69 settings the app defines — AVATAR_ENGINE, FACE_RESTORE,
-    # LLM_PROVIDER, CORS_ORIGINS, WHISPER_MODEL and TTS_PROVIDER among them. A
-    # setting changed in .env simply had no effect in the container, with no
-    # error to explain why. (README and SETUP_GUIDE both start with
-    # `cp .env.example .env`, so the file is there.)
-    env_file: .env
-    # Overrides that must win over .env: inside the compose network these are
+    # The app's settings come from an env_file, named in the override file
+    # (.env) or the production file (.env.prod) and deliberately not here:
+    # Compose appends env_file entries across files and every one must exist,
+    # so naming .env here stopped production — which has no .env — from
+    # starting at all, and would have mixed development values into it.
+    #
+    # Overrides that must win over that file: inside the compose network these are
     # service names, not localhost, and .env is written for running the
     # backend directly on the host. `environment` takes precedence over
     # `env_file`, which is what makes this work.
@@ -102,13 +102,6 @@ services:
     networks:
       - avatar-network
     restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
 
   frontend:
     build:
@@ -163,10 +156,8 @@ services:
     # schedule does not fire once per replica.
     command: celery -A app.celery_app worker --beat --schedule /tmp/celerybeat-schedule --loglevel=info --concurrency=2
     # Same reasoning as the backend: the worker runs the same application code
-    # (avatar_animator.animate, tts_service.synthesize), so it needs the same
-    # settings. An allowlist here meant a task could behave differently from
-    # the API serving it, on the same .env.
-    env_file: .env
+    # (avatar_animator.animate, tts_service.synthesize), so it is given the
+    # same env_file, in the same two places.
     environment:
       - DATABASE_URL=postgresql://${DATABASE_USER:-avatar_user}:${DATABASE_PASSWORD:-change_this_password}@postgres:5432/${DATABASE_NAME:-avatar_db}
       - REDIS_URL=redis://redis:6379/0
@@ -191,13 +182,6 @@ services:
     networks:
       - avatar-network
     restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
 
   flower:
     build:
@@ -205,9 +189,6 @@ services:
       dockerfile: Dockerfile
     container_name: avatar-flower
     command: celery -A app.celery_app flower --port=5555
-    # Flower imports the app, and the app refuses to start without its
-    # secrets — with no env_file this container crash-looped.
-    env_file: .env
     environment:
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
