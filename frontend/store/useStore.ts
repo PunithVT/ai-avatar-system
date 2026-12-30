@@ -42,6 +42,8 @@ interface AppState {
   setWsConnected: (connected: boolean) => void
 }
 
+const STORAGE_KEY = 'avatar-system-storage'
+
 export const useStore = create<AppState>()(
   persist(
     (set) => ({
@@ -59,7 +61,7 @@ export const useStore = create<AppState>()(
       setWsConnected: (connected) => set({ wsConnected: connected }),
     }),
     {
-      name: 'avatar-system-storage',
+      name: STORAGE_KEY,
       // Don't auto-rehydrate from localStorage during client module init —
       // that happens synchronously, BEFORE React's first client render, so
       // if a persisted value differs from the default used in the
@@ -76,3 +78,24 @@ export const useStore = create<AppState>()(
     }
   )
 )
+
+/**
+ * Take over the token another tab has just stored, when it is for the
+ * account already signed in here. Changing a password revokes every older
+ * token; without this, the other open tabs would sign themselves out on
+ * their next request and wipe the new token from the shared storage.
+ *
+ * Only the credentials: a preference such as hands-free belongs to the tab it
+ * was set in, and copying it would open the microphone in all of them.
+ */
+export function adoptStoredAuth(event: { key: string | null; newValue: string | null }): void {
+  if (event.key !== STORAGE_KEY || !event.newValue) return
+  try {
+    const stored = JSON.parse(event.newValue)?.state as Partial<Pick<AppState, 'token' | 'user'>> | undefined
+    const { token, user, setAuth } = useStore.getState()
+    if (!token || !stored?.token || !stored.user || stored.user.id !== user?.id) return
+    if (stored.token !== token) setAuth(stored.token, stored.user)
+  } catch {
+    /* not our data */
+  }
+}

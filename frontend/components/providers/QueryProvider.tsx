@@ -3,7 +3,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useEffect, useState, type ReactNode } from 'react'
 import { initWebVitals } from '@/lib/vitals'
-import { useStore } from '@/store/useStore'
+import { adoptStoredAuth, useStore } from '@/store/useStore'
 
 export function QueryProvider({ children }: { children: ReactNode }) {
   const [queryClient] = useState(() => new QueryClient({
@@ -28,6 +28,11 @@ export function QueryProvider({ children }: { children: ReactNode }) {
     Promise.resolve(useStore.persist.rehydrate()).then(() => {
       useStore.setState({ hasHydrated: true })
     })
+  }, [])
+
+  useEffect(() => {
+    window.addEventListener('storage', adoptStoredAuth)
+    return () => window.removeEventListener('storage', adoptStoredAuth)
   }, [])
 
   return (

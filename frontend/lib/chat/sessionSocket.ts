@@ -12,6 +12,11 @@ export const WS_AUTH_REJECT_CODE = 4401
  * do with the user's credentials.
  */
 export const WS_GONE_CODE = 4404
+/**
+ * The account has been deactivated. Not retryable, and signing in again would
+ * not help, so the token is kept and the user is told.
+ */
+export const WS_DEACTIVATED_CODE = 4403
 /** Standard "try again later" — the server is at its connection cap. */
 export const WS_AT_CAPACITY_CODE = 1013
 /**
@@ -31,11 +36,11 @@ export const WS_ESTABLISHED_FALLBACK_MS = 2000
 export type SocketStatus = 'connecting' | 'connected' | 'disconnected'
 
 /**
- * Why reconnecting stopped: the token was rejected, the conversation no
- * longer exists, the session was taken over by another connection, or the
- * retries ran out.
+ * Why reconnecting stopped: the token was rejected, the account has been
+ * deactivated, the conversation no longer exists, the session was taken over
+ * by another connection, or the retries ran out.
  */
-export type StallReason = 'auth' | 'gone' | 'replaced' | 'lost'
+export type StallReason = 'auth' | 'deactivated' | 'gone' | 'replaced' | 'lost'
 
 export interface SessionSocketCallbacks {
   onStatus(status: SocketStatus): void
@@ -154,7 +159,7 @@ export class SessionSocket {
    * report `connected`.
    *
    * This is deliberately NOT done in `onopen`. The server accepts a socket
-   * and then closes it with 4401 / 4404 / 1013 when it is refusing the
+   * and then closes it with 4401 / 4403 / 4404 / 1013 when it is refusing the
    * connection, so `onopen` fires for refusals as well. Resetting the retry
    * counter there meant a server at capacity was retried every second,
    * forever, with a "connected" flash and a toast each time. A frame from
@@ -232,6 +237,10 @@ export class SessionSocket {
 
       if (event.code === WS_AUTH_REJECT_CODE) {
         this.callbacks.onStalled('auth')
+        return
+      }
+      if (event.code === WS_DEACTIVATED_CODE) {
+        this.callbacks.onStalled('deactivated')
         return
       }
       if (event.code === WS_GONE_CODE) {
