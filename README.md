@@ -34,7 +34,7 @@
 </p>
 
 > **The most complete open-source AI avatar / digital human system.**
-> Real-time talking-head lip-sync · Zero-shot voice cloning · Multi-LLM · Runs 100% locally or on AWS.
+> Real-time talking-head lip-sync · Zero-shot voice cloning (optional) · Multi-LLM · Runs locally or on AWS.
 
 <br/>
 
@@ -48,7 +48,7 @@
 
 ## 🎬 What is AvatarAI?
 
-AvatarAI is an open-source, production-ready platform for building **photorealistic AI avatar conversations**. Upload any face photo, clone a voice from a 10-second audio clip, and have a real-time conversation — with **lip-sync video generated on every single response**.
+AvatarAI is an open-source, production-ready platform for building **photorealistic AI avatar conversations**. Upload any face photo and have a real-time conversation — with **lip-sync video generated on every single response**. Replies use a natural stock voice, or a voice cloned from a 10-second audio clip in an install set up for that ([one or the other today](#-voice-cloning), not lip-sync and cloning together).
 
 <div align="center">
 
@@ -59,16 +59,16 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 </div>
 
 ```
-[mic] → Whisper STT → Claude / GPT / Ollama (streaming) → Chatterbox TTS → MuseTalk lip-sync → [video]
+[mic] → Whisper STT → Claude / GPT / Ollama (streaming) → TTS → MuseTalk lip-sync → [video]
                               < 2–4 s to first video chunk on AWS GPU >
 ```
 
 **What makes AvatarAI different:**
-- 🎤 **Zero-shot voice cloning** — 10 seconds of audio is all you need (Chatterbox Multilingual)
+- 🎤 **Zero-shot voice cloning** — 10 seconds of audio is all you need (Chatterbox Multilingual). Optional, and [not in the same install as MuseTalk lip-sync](#-voice-cloning)
 - 🎭 **Any face, any language** — upload a JPEG, pick from 23 languages, start talking
 - ⚡ **Token-streaming pipeline** — the LLM streams live tokens while TTS + lip-sync run per sentence; the first video chunk plays before the model finishes its reply
 - ✋ **Barge-in** — speak (or hit stop) mid-reply and the avatar yields instantly, like a real conversation
-- 🔒 **100% local mode** — local storage, local Whisper, local LLM via Ollama: nothing leaves your machine
+- 🔒 **Local mode** — local storage, local Whisper, local LLM via Ollama, and a [local voice](#-voice-cloning) (`TTS_PROVIDER=supertonic`; the default voice is Microsoft's online Edge TTS)
 - 🔌 **Multi-LLM** — Claude (with prompt caching), GPT-4o, or any local model via Ollama / vLLM / LM Studio
 - 🚀 **AWS GPU deployment** — one-command deploy to `g5.xlarge` for true real-time (~30 FPS)
 - 🏗️ **Production-grade** — JWT + httpOnly-cookie auth, per-user rate limiting, Postgres + Alembic, S3/CloudFront, Prometheus, CI, a real test suite — the only project in this niche you can ship as a product, not just a demo
@@ -120,7 +120,7 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 |---|---|---|---|---|
 | Real-time conversation | ✅ WebSocket streaming | ❌ offline video gen | ✅ (Gradio / WebRTC spin-off) | ✅ |
 | Lip-sync video | ✅ MuseTalk V1.5 | ✅ proprietary models | ✅ multiple engines | ❌ (drives external avatars) |
-| Voice cloning | ✅ 10 s, 23 languages | ✅ | ✅ | ❌ |
+| Voice cloning | ✅ 10 s, 23 languages ([instead of lip-sync](#-voice-cloning)) | ✅ | ✅ | ❌ |
 | Barge-in / interruption | ✅ | ❌ | ✅ (stream variant) | ✅ |
 | Local / free LLM | ✅ Ollama, vLLM | ❌ | ✅ | ✅ |
 | Web app with auth & history | ✅ Next.js + JWT + Postgres | ❌ Windows client | ❌ Gradio demo UI | ❌ library |
@@ -136,14 +136,14 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 | Category | Details |
 |---|---|
 | 🤖 **LLM Backends** | Claude (prompt-cached) · GPT-4o · **Ollama / vLLM / LM Studio (local, free)** |
-| 🎤 **Voice Cloning** | Record 10–60 s → Chatterbox Multilingual zero-shot cloning |
+| 🎤 **Voice Cloning** | Record 10–60 s → Chatterbox Multilingual zero-shot cloning. Optional: [needs an install without MuseTalk](#-voice-cloning) |
 | 🗣️ **Speech-to-Text** | Whisper (`faster-whisper`, CUDA) · optional streaming recognizer (sherpa-onnx) with a running transcript |
 | 🎬 **Lip-Sync Video** | MuseTalk V1.5 persistent worker (30 FPS on GPU) · optional GFPGAN restore · FFmpeg fallback (CPU) |
 | ⚡ **Streaming Pipeline** | Live LLM tokens + per-sentence video chunks over WebSocket |
 | ✋ **Barge-In** | Speak or hit stop mid-reply — in-flight turn cancels in ms |
-| 🔉 **TTS Engines** | chatterbox (voice cloning; optional, separate venv) · supertonic (local CPU; optional) · edge-tts (free neural voices) → gTTS — never silent |
+| 🔉 **TTS Engines** | chatterbox (voice cloning; optional, instead of MuseTalk) · supertonic (local CPU; optional) · edge-tts (free neural voices) → gTTS — never silent |
 | 😊 **Emotion Detection** | Live emotion badges per message |
-| 🌍 **23 Languages** | Whisper multilingual STT + Chatterbox multilingual TTS |
+| 🌍 **23 Languages** | Whisper multilingual STT + Edge TTS or Chatterbox voices |
 | 🏠 **Local-First Storage** | `USE_LOCAL_STORAGE=true` — no AWS needed for dev |
 | 🔐 **Auth & Sessions** | JWT authentication, conversation history, persistent sessions |
 | 📊 **Observability** | Prometheus · Celery Flower · Sentry · structured logging |
@@ -171,7 +171,7 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 │  │  split sentences → TTS → MuseTalk → stream chunks    │    │
 │  └──────────────────────────────────────────────────────┘    │
 │  ┌──────────┐ ┌───────────┐ ┌──────────┐ ┌───────────────┐  │
-│  │  Whisper │ │Claude/GPT │ │ XTTS v2  │ │  MuseTalk     │  │
+│  │  Whisper │ │Claude/GPT │ │ Edge TTS │ │  MuseTalk     │  │
 │  │   STT    │ │  / Llama  │ │   TTS    │ │  (GPU/CPU)    │  │
 │  └──────────┘ └───────────┘ └──────────┘ └───────────────┘  │
 │  ┌──────────┐ ┌──────────┐  ┌──────────┐ ┌───────────────┐  │
@@ -194,9 +194,9 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
         ▼
   Split into sentences ────────► ["Hello!", "How are you?", ...]
         │
-        ├── sentence 1 → XTTS → MuseTalk → video_chunk WS → browser plays
-        ├── sentence 2 → XTTS → MuseTalk → video_chunk WS → queued
-        └── sentence N → XTTS → MuseTalk → video_chunk WS → queued
+        ├── sentence 1 → TTS → MuseTalk → video_chunk WS → browser plays
+        ├── sentence 2 → TTS → MuseTalk → video_chunk WS → queued
+        └── sentence N → TTS → MuseTalk → video_chunk WS → queued
 ```
 
 ---
@@ -229,11 +229,15 @@ ai-avatar-system/
 │   ├── main.tf                 # AWS Terraform (ECS, RDS, ElastiCache, S3, CloudFront)
 │   └── variables.tf
 ├── scripts/
+│   ├── generate_secrets.sh     # Fill in the signing keys in .env / .env.prod
+│   ├── seed_demo.py            # Create three demo avatars
 │   ├── setup_musetalk.sh       # Download MuseTalk models (~9 GB)
 │   └── deploy-aws.sh           # One-command EC2 GPU deployment
 ├── docker-compose.yml          # Base stack — publishes nothing, mounts no source
-├── docker-compose.override.yml # Development: localhost ports + backend source mount (auto-loaded)
+├── docker-compose.override.yml # Development: .env, localhost ports, source mount (auto-loaded)
+├── docker-compose.gpu.yml      # Development on an NVIDIA GPU (optional)
 ├── docker-compose.prod.yml     # Production additions (GPU, model + upload mounts, logging)
+├── start.sh                    # One-command local start (./start.sh --help)
 ├── deploy.sh                   # ECR push + Terraform deploy (ECS path)
 ├── .env.example                # Development env template
 └── .env.prod.example           # Production env template
@@ -248,14 +252,32 @@ ai-avatar-system/
 - **Docker & Docker Compose** v2+ (recommended)
 - OR: Python 3.11+, Node.js 20.9+, FFmpeg, PostgreSQL, Redis
 
-### Option A — Docker / CPU (development)
+### Option A — Docker (development)
+
+Works with or without a GPU.
 
 ```bash
 git clone https://github.com/PunithVT/ai-avatar-system.git
 cd ai-avatar-system
-cp .env.example .env          # add your ANTHROPIC_API_KEY (or OPENAI_API_KEY)
+cp .env.example .env
+bash scripts/generate_secrets.sh     # fills in SECRET_KEY and JWT_SECRET_KEY
+```
+
+Open `.env` in an editor and set `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`
+together with `LLM_PROVIDER=openai` and a model such as `LLM_MODEL=gpt-4o`).
+Then start everything:
+
+```bash
 docker compose up -d
 ```
+
+The first start builds the images and takes a while. `./start.sh` does the same
+steps in one go, waits until the app answers, and shows the log if it does not.
+
+> The two signing keys are required: the backend refuses to start on the
+> placeholders in `.env.example`. On a machine without `bash`, run
+> `openssl rand -hex 32` twice and paste one result after `SECRET_KEY=` and the
+> other after `JWT_SECRET_KEY=` in `.env`.
 
 | Service | URL |
 |---|---|
@@ -266,27 +288,69 @@ docker compose up -d
 
 > **No AWS required.** Set `USE_LOCAL_STORAGE=true` (default) — uploads saved to `backend/uploads/`.
 
-**Want something to talk to immediately?** Seed three ready-made demo avatars (AI-generated faces + personalities):
+**Using an NVIDIA GPU.** The plain command above runs on the CPU. With the
+NVIDIA driver and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+installed, start with this instead:
 
 ```bash
-backend/venv/bin/python scripts/seed_demo.py            # or any python with `requests`
-backend/venv/bin/python scripts/seed_demo.py --with-voices   # + cloned demo voices
+docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.gpu.yml up -d
 ```
+
+To make that the default for every `docker compose` command and for
+`./start.sh`, add this line to `.env` (on Windows, separate the names with `;`):
+
+```env
+COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.gpu.yml
+```
+
+**Want something to talk to immediately?** Create three ready-made demo avatars
+(AI-generated faces with their own personalities):
+
+```bash
+docker compose exec -T backend python - < scripts/seed_demo.py     # Option A (Docker)
+backend/venv/bin/python scripts/seed_demo.py                       # Option B (manual)
+```
+
+Avatars are private to the account that owns them, so the script creates a demo
+account and prints its email and password. **Sign in with those** to see the
+avatars. To put them in an account of your own instead, add
+`--email you@example.com --password 'your-password'` (after `python -` in the
+Docker command); the account is created if it does not exist, and running it
+again adds nothing twice.
 
 Prebuilt images are also published on every release — `ghcr.io/punithvt/ai-avatar-system-backend` and `…-frontend`.
 
 ### Option B — Manual (development)
 
+From the project root:
+
+```bash
+cp .env.example .env
+bash scripts/generate_secrets.sh     # fills in SECRET_KEY and JWT_SECRET_KEY
+```
+
+Set your `ANTHROPIC_API_KEY` in `.env` as in Option A. PostgreSQL and Redis have
+to be running; the quickest way is to run just those two in Docker:
+
+```bash
+docker compose up -d postgres redis
+```
+
+(With your own PostgreSQL, create a user and database that match `DATABASE_URL`
+in `.env`.) Then:
+
 ```bash
 # Backend
 cd backend
-python -m venv venv && source venv/bin/activate
+python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-cp ../.env.example ../.env
 alembic upgrade head
 uvicorn main:app --reload --port 8000
+```
 
-# Frontend (new terminal)
+```bash
+# Frontend (new terminal, from the project root)
 cd frontend
 npm install
 npm run dev
@@ -298,12 +362,17 @@ npm run dev
 # Download models (~9 GB, one-time)
 bash scripts/setup_musetalk.sh
 
-# Set in .env
-AVATAR_ENGINE=musetalk
-
-# Restart
-docker compose restart backend
 ```
+
+`AVATAR_ENGINE=musetalk` is already the default in `.env`. Restart the backend
+so it finds the models:
+
+```bash
+docker compose restart backend       # Docker; otherwise restart uvicorn
+```
+
+> After changing `.env`, use `docker compose up -d` instead: `restart` keeps
+> the old settings.
 
 ---
 
@@ -327,12 +396,23 @@ MuseTalk achieves **30 FPS at 256×256 on a V100-class GPU** (source: [MuseTalk 
 # 1. Launch g5.xlarge with Ubuntu 22.04 LTS, SSH in, then:
 bash <(curl -fsSL https://raw.githubusercontent.com/PunithVT/ai-avatar-system/main/scripts/deploy-aws.sh)
 
-# 2. Fill in API keys:
+# 2. Fill in your settings:
 nano /opt/ai-avatar-system/.env.prod
 
-# 3. Redeploy with your keys:
-bash /opt/ai-avatar-system/scripts/deploy-aws.sh --update
+# 3. Deploy with them. Use this same command for every later update:
+bash /opt/ai-avatar-system/scripts/deploy-aws.sh
 ```
+
+In step 2, set at least:
+
+- `ANTHROPIC_API_KEY`
+- `DATABASE_PASSWORD` — letters and digits. Choose it before the first start:
+  Postgres keeps the password it was created with.
+- `BACKEND_URL`, `FRONTEND_URL` and `CORS_ORIGINS` — your `https://` address.
+
+`SECRET_KEY` and `JWT_SECRET_KEY` are generated for you. Running the script again
+updates the installation in place; it never deletes `.env.prod`, uploads or
+model weights.
 
 The script automatically:
 - Installs Docker + nvidia-docker2
@@ -343,13 +423,21 @@ The script automatically:
 ### Manual Production Docker
 
 ```bash
-cp .env.prod.example .env.prod   # fill in your values
+cp .env.prod.example .env.prod
+bash scripts/generate_secrets.sh .env.prod   # fills in SECRET_KEY and JWT_SECRET_KEY
+nano .env.prod                               # the same settings as in step 2 above
+bash scripts/setup_musetalk.sh               # lip-sync models (~9 GB, one-time)
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
 
 `--env-file .env.prod` is required: it is where the `${...}` substitutions in
 the compose files (the URLs the frontend is built with, the database password)
-come from. Without it they silently fall back to development defaults.
+come from. Without it they silently fall back to development defaults. No `.env`
+file is needed on a production host.
+
+> The compose stack always uses its own Postgres and Redis containers. The
+> `DATABASE_URL`, `REDIS_URL` and `CELERY_…` values in `.env.prod` are ignored
+> there.
 
 > **Upgrading an existing deployment:** earlier versions started the stack
 > without `--env-file`, so Postgres was initialised with the placeholder
@@ -357,16 +445,47 @@ come from. Without it they silently fall back to development defaults.
 > either keep `DATABASE_PASSWORD=change_this_password` in `.env.prod`, or
 > change the password inside Postgres first
 > (`ALTER USER avatar_user PASSWORD '...'`) and then set the same value.
+>
+> **Signing keys.** The app no longer starts when `SECRET_KEY` or
+> `JWT_SECRET_KEY` is a placeholder from the example files or the
+> documentation, because anyone could forge logins with it. Run
+> `bash scripts/generate_secrets.sh .env.prod` (`deploy-aws.sh` does this
+> itself, but see the next note). It replaces only placeholders; if it replaces one, everyone has to
+> sign in again.
+>
+> **First update with `deploy-aws.sh`.** The copy of the script already on the
+> server does none of this, and without `--update` it deletes the
+> installation. Fetch the new version first, then run it:
+>
+> ```bash
+> cd /opt/ai-avatar-system
+> git pull --ff-only origin main
+> bash scripts/deploy-aws.sh
+> ```
+>
+> **nginx.** After pulling a new `nginx.conf`, restart that container:
+> `docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart nginx`.
+> (`deploy-aws.sh` does this too.)
+>
+> **A load balancer or TLS proxy in front.** nginx now passes on the address
+> it sees, not the one the client claims. Behind another proxy that is the
+> proxy's address, so follow the `set_real_ip_from` comment at the top of
+> `nginx/nginx.conf`, or all visitors share one rate limit.
+>
+> **Developing on a GPU.** `docker compose up` no longer reserves one; see
+> [Option A](#option-a--docker-development).
 
-**How the three compose files fit together:**
-- `docker-compose.yml` is the base and is safe on its own: no application or
-  database port is published and no source directory is mounted.
+**How the compose files fit together:**
+- `docker-compose.yml` is the base for every setup: no application or database
+  port is published, no source directory is mounted, and no GPU is required.
 - `docker-compose.override.yml` is loaded automatically by a plain
-  `docker compose up` and adds the development conveniences — the backend,
-  frontend, Postgres, Redis and Flower on `127.0.0.1`, and the backend source
+  `docker compose up` and adds `.env` and the development conveniences — the
+  backend, frontend, Postgres, Redis and Flower on `127.0.0.1`, and the backend source
   mount. It is **not** loaded when files are named with `-f`, so none of that
   reaches production.
+- `docker-compose.gpu.yml` is optional and gives the development stack a GPU.
 - `docker-compose.prod.yml` adds, for a GPU host:
+  - Settings from `.env.prod`
   - GPU reservation (`nvidia` driver, count=1) for backend + celery-worker
   - `float16` inference enabled automatically on CUDA → ~2× speedup
   - `backend/models` (the MuseTalk weights) and `backend/uploads` mounted from the host
@@ -675,22 +794,45 @@ Powered by [Chatterbox Multilingual](https://github.com/resemble-ai/chatterbox) 
 2. Record 10–60 s of clear speech (or upload a WAV/MP3/WebM)
 3. Name it → **Clone** → select it for your session
 
-Every TTS response then uses your cloned voice.
+**In the default install the cloned voice is saved but not heard:** replies use
+a stock voice, and the app tells you so. Hearing it needs Chatterbox, which is
+a separate choice:
 
-> **Chatterbox needs its own environment.** It is *not* in `requirements.txt`,
-> because it pins `torch==2.6.0` / `transformers==5.2.0` / `librosa==0.11.0`
-> while the MuseTalk lip-sync pipeline needs torch 2.2 / transformers 4.37 —
-> the two cannot share one virtualenv. Install it separately:
->
-> ```bash
-> python -m venv venv-tts
-> ./venv-tts/bin/pip install -r backend/requirements-tts.txt
-> ```
->
-> Without it nothing breaks: TTS falls through to **edge-tts** (free Microsoft
-> neural voices, CPU-only) and then gTTS. Voice cloning is the only feature
-> that requires Chatterbox, so set `TTS_PROVIDER=chatterbox` only once it is
-> actually installed.
+> **One install does lip-sync or cloned voices, not both.** Chatterbox pins
+> `torch==2.6.0` / `transformers==5.2.0` / `librosa==0.11.0`, while the
+> MuseTalk lip-sync pipeline needs torch 2.2 / transformers 4.37, and the
+> backend loads both from its own Python environment. So Chatterbox is not in
+> `requirements.txt` or in the Docker image, and installing it into a second
+> virtualenv has no effect.
+
+| | Lip-sync video | Cloned voices |
+|---|---|---|
+| Default install, Docker images, AWS deploy | ✅ MuseTalk | ❌ stock voice |
+| Backend with Chatterbox added | ❌ still image + voice | ✅ |
+
+To have cloned voices, follow [Option B](#option-b--manual-development), then
+replace the packages in that backend environment (MuseTalk stops working in it):
+
+```bash
+cd backend
+source venv/bin/activate
+pip install -r requirements-tts.txt
+pip install torchvision==0.21.0    # the version that matches torch 2.6
+```
+
+and set in `.env`, then restart the backend:
+
+```env
+TTS_PROVIDER=chatterbox
+AVATAR_ENGINE=simple
+```
+
+pip will warn that these versions differ from `requirements.txt`; that is the
+conflict described above. This combination is not covered by the automated
+tests. A GPU is strongly recommended.
+
+Without Chatterbox nothing breaks: speech comes from **edge-tts** (free
+Microsoft neural voices, CPU-only, needs the network) and then gTTS.
 
 **A local voice with no network: `TTS_PROVIDER=supertonic`.** Edge TTS is an
 unofficial Microsoft endpoint: it needs the network and could stop working.
@@ -717,8 +859,9 @@ curl -X POST http://localhost:8000/api/v1/voices/clone \
 
 ```bash
 POST /api/v1/users/register   { "email": "...", "username": "...", "password": "..." }
-POST /api/v1/users/login      form: username=... password=...   → { "access_token": "..." }
+POST /api/v1/users/login      form: username=<email> password=... → { "access_token": "..." }
 POST /api/v1/users/guest      (no body)                         → { "access_token": "..." }
+POST /api/v1/users/refresh    guests only; renews the token     → { "access_token": "..." }
 POST /api/v1/users/logout     clears the httpOnly auth cookie
 
 # Every resource route requires an identity — pass the bearer token:
@@ -729,9 +872,10 @@ Authorization: Bearer <access_token>
 `/guest` backs the UI's **Continue as Guest** button. It creates a real but
 anonymous account, so a guest's avatars and transcripts are scoped to them
 alone — guests never share data with each other. Guest accounts have no
-usable password (they are reachable only via the token above) and are deleted
-after `GUEST_RETENTION_HOURS` of inactivity by the `cleanup_guest_accounts`
-task. Set `GUEST_ACCOUNTS_ENABLED=false` to require sign-up.
+usable password (they are reachable only via the token above, which
+`/refresh` renews for as long as the app is in use) and are deleted after
+`GUEST_RETENTION_HOURS` of inactivity by the `cleanup_guest_accounts` task.
+Set `GUEST_ACCOUNTS_ENABLED=false` to require sign-up.
 
 Registration rules: passwords are 8–128 characters, usernames are 3–39
 characters of `[A-Za-z0-9_-]` (must start and end alphanumeric), and email
@@ -805,9 +949,9 @@ AVATAR_ENGINE=musetalk            # musetalk (default) | liveavatar (48GB+) | si
 MUSETALK_PATH=models/MuseTalk
 
 # TTS — automatic fallback chain: chatterbox → edge-tts → gtts
-# chatterbox requires backend/requirements-tts.txt in its own venv (see
-# "Voice Cloning"); without it this transparently uses edge-tts.
-TTS_PROVIDER=chatterbox
+# chatterbox is not installed by default (see "Voice Cloning"); without it
+# this transparently uses edge-tts.
+TTS_PROVIDER=chatterbox           # chatterbox | edge | gtts | supertonic (local)
 
 # STT
 WHISPER_MODEL=large-v3-turbo      # tiny | base | small | medium | large-v3 | large-v3-turbo
@@ -816,11 +960,22 @@ WHISPER_MODEL=large-v3-turbo      # tiny | base | small | medium | large-v3 | la
 USE_LOCAL_STORAGE=true            # false → AWS S3 (+ presigned URLs / CloudFront)
 S3_BUCKET_NAME=...
 
-# Auth (≥32 chars enforced at boot)
-SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
-JWT_SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+# Auth — both required: random, different, at least 32 characters
+SECRET_KEY=
+JWT_SECRET_KEY=
 JWT_EXPIRATION_HOURS=24
 ```
+
+Fill in the two keys with a command, not by hand. It writes a random value for
+each and leaves keys you have already set alone:
+
+```bash
+bash scripts/generate_secrets.sh             # .env
+bash scripts/generate_secrets.sh .env.prod   # production
+```
+
+Commands do not run inside a `.env` file: a line such as `SECRET_KEY=$(...)`
+is taken literally, and the app refuses it.
 
 ---
 
@@ -849,8 +1004,8 @@ JWT_EXPIRATION_HOURS=24
 |---|---|
 | Claude / GPT-4o / Ollama (local) | LLM conversation |
 | Whisper (`faster-whisper`) | Speech-to-text |
-| Chatterbox Multilingual (Resemble AI) | TTS + zero-shot voice cloning, 23 languages |
-| Edge TTS → gTTS | Free no-GPU fallback voices |
+| Edge TTS → gTTS | Default voices: free, no GPU |
+| Chatterbox Multilingual (Resemble AI) | Optional: zero-shot voice cloning, 23 languages (without MuseTalk) |
 | MuseTalk V1.5 | Photorealistic lip-sync (30 FPS on GPU) |
 
 ---
@@ -903,13 +1058,15 @@ No — everything runs on CPU. MuseTalk takes 30–90 s/sentence on CPU (the `si
 <details>
 <summary><strong>Can I run it with no API key, fully offline?</strong></summary>
 
-Yes — set `LLM_PROVIDER=ollama`, run [Ollama](https://ollama.com) (`ollama run llama3.1`), and you have a fully local, free conversation stack: Whisper STT, local LLM, Chatterbox TTS, MuseTalk video.
+Yes, with two settings. Set `LLM_PROVIDER=ollama` and `LLM_MODEL=llama3.1`, and run [Ollama](https://ollama.com) (`ollama run llama3.1`): no API key is needed. (With the backend in Docker, also set `OPENAI_BASE_URL` to an address the container can reach, such as `http://host.docker.internal:11434/v1` on Docker Desktop.)
+
+The default voice, Edge TTS, still uses the network. For speech on your own machine set `TTS_PROVIDER=supertonic` as well (18 of the 23 languages). Whisper and MuseTalk already run locally. The models are downloaded the first time each is used, so start once while online.
 </details>
 
 <details>
 <summary><strong>How do I get something to talk to quickly?</strong></summary>
 
-Run `python scripts/seed_demo.py` — it creates three demo avatars (AI-generated faces, distinct personalities) and optionally cloned demo voices with `--with-voices`.
+Run the demo script from the [Quick Start](#-quick-start). It creates three demo avatars (AI-generated faces, distinct personalities) in a new account and prints the email and password to sign in with.
 </details>
 
 <details>
@@ -927,7 +1084,7 @@ The MuseTalk persistent worker loads all models into GPU VRAM on the first reque
 <details>
 <summary><strong>What happens if the TTS model can't load?</strong></summary>
 
-The pipeline degrades gracefully: chatterbox → **edge-tts** (free Microsoft neural voices) → gTTS. The UI shows a one-time notice when a cloned voice couldn't be applied.
+The pipeline degrades gracefully: chatterbox (if installed) → **edge-tts** (free Microsoft neural voices) → gTTS. The UI shows a one-time notice when a cloned voice couldn't be applied.
 </details>
 
 <details>

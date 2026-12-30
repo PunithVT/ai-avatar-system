@@ -294,7 +294,7 @@ async def test_a_bad_voice_message_is_refused_with_a_reason(tmp_path, monkeypatc
     monkeypatch.setattr(wsmod.stt_service, "provider", "whisper")
     monkeypatch.setattr(wsmod.stt_service, "model", Model())
     monkeypatch.setattr(stt_module, "MAX_RECORDING_SECS", 1)
-    monkeypatch.setattr(wsmod, "_private_session_dir", lambda session_id: tmp_path)
+    monkeypatch.setattr(wsmod, "_private_session_dir", lambda session_id, data: tmp_path)
     _tone(tmp_path / "other.wav", 0.5)
     payload = (
         _concat_playlist("other.wav")

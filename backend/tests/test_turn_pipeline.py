@@ -110,7 +110,7 @@ def rig(monkeypatch, tmp_path):
     async def serving_url(key):
         return f"http://test/{key}"
 
-    async def persist(session_id, role, content, latency=None):
+    async def persist(session_id, role, content, latency=None, message_id=None):
         r.persisted.append((role, content))
 
     async def noop(*a, **k):
@@ -225,16 +225,26 @@ async def test_the_summary_does_not_delay_the_reply_that_triggers_it(rig, monkey
 
 
 # ── interruption ─────────────────────────────────────────────────────────
-async def test_cancelling_a_turn_with_a_full_sentence_queue_does_not_hang(rig):
+async def test_a_reply_far_ahead_of_its_animation_is_shown_and_saved_and_can_be_cut(rig):
     """
-    The producer's `finally` awaited queue.put(None). With the queue full and
-    its consumer already cancelled, that never returned: the turn task and the
-    provider's HTTP stream stayed open forever.
+    The producer used to stop reading the model once a few sentences were
+    waiting to be animated: the text on screen froze mid-reply, and the final
+    message and the save waited for the pictures. And when such a turn was
+    cancelled it hung, on a put() to a queue nobody would read again.
     """
-    rig.reply = " ".join(f"Sentence number {i} is right here." for i in range(12))
+    rig.reply = " ".join(f"Sentence number {i} is right here." for i in range(30))
     rig.animate_delay = 30  # the consumer is stuck on the first chunk
     task = asyncio.create_task(rig.manager._handle_text_input_inner("s1", "tell me a lot"))
-    await asyncio.sleep(0.3)  # producer fills the queue and blocks on put()
+    await asyncio.sleep(0.3)
+
+    assert rig.socket.sent[-1]["type"] in ("message", "status"), rig.socket.sent[-1]
+    assert "".join(m["token"] for m in rig.socket.sent if m["type"] == "token").strip() == rig.reply
+    assert "message" in rig.socket.types()
+    assert ("assistant", rig.reply) in rig.persisted
+    assert not [m for m in rig.socket.sent if m["type"] == "video_chunk"]
+    # Synthesis, unlike the text, does not run ahead without limit: one being
+    # animated, two waiting, one more waiting to join them.
+    assert len([e for e in rig.events if e.startswith("tts-start")]) == 4
 
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=3)
@@ -417,6 +427,87 @@ async def test_a_reply_with_nothing_sayable_at_all_is_not_a_failure(rig, tmp_pat
     assert errors == ["Avatar animation failed for all sentences."]
 
 
+async def test_markup_is_not_spoken_but_the_text_is_left_as_written(rig, monkeypatch):
+    said = []
+    real = wsmod.tts_service.synthesize
+
+    async def synth(text, **kw):
+        said.append(text)
+        return await real(text, **kw)
+
+    monkeypatch.setattr(wsmod.tts_service, "synthesize", synth)
+    rig.reply = (
+        "Here is **the way**: read [the docs. All of them](https://example.com/a?b=1).\n"
+        "```py\nprint('one. two. three.')\n```\nDr. Lee agrees 🙂."
+    )
+    await rig.manager._handle_text_input_inner("s1", "question")
+
+    assert said == ["Here is the way:", "read the docs. All of them.", "Dr. Lee agrees."]
+    chunks = [m for m in rig.socket.sent if m["type"] == "video_chunk"]
+    assert [(c["chunk_index"], c["text"]) for c in chunks] == [
+        (0, "Here is **the way**:"),
+        (1, "read [the docs. All of them](https://example.com/a?b=1)."),
+        (2, "Dr. Lee agrees 🙂."),
+    ]
+    whole = [m for m in rig.socket.sent if m["type"] == "message"][0]["content"]
+    assert whole.strip() == rig.reply
+    assert ("assistant", rig.reply) in rig.persisted
+
+
+async def test_a_reply_that_is_only_code_is_not_a_failure(rig):
+    rig.reply = "```py\nprint('hello there. and more')\n```"
+    await rig.manager._handle_text_input_inner("s1", "question")
+    assert rig.events == []
+    assert not [m for m in rig.socket.sent if m["type"] in ("error", "video_chunk")]
+    assert rig.socket.sent[-1] == {"type": "video_chunk_end", "sent_chunks": 0}
+
+
+async def test_a_chinese_reply_starts_being_spoken_before_it_is_finished(rig, monkeypatch):
+    """No spaces and no ASCII full stop: all of it used to be one clip."""
+    at = []
+
+    async def stream(messages, system_prompt=None):
+        for piece in ["当然可以，", "我来帮", "你。今天", "天气很好！", "我们", "走吧。"]:
+            yield piece
+            await asyncio.sleep(0.02)
+        at.append("model-done")
+
+    async def synth(text, output_path, speaker_wav=None, language="en"):
+        at.append(text)
+        Path(output_path).write_bytes(b"wav")
+        return SynthResult(output_path=output_path, engine="x", fallback=False, voice_cloned=False)
+
+    monkeypatch.setattr(wsmod.llm_service, "stream_response", stream)
+    monkeypatch.setattr(wsmod.tts_service, "synthesize", synth)
+    await rig.manager._handle_text_input_inner("s1", "question")
+    assert at == ["当然可以，", "我来帮你。", "今天天气很好！", "model-done", "我们走吧。"]
+
+
+async def test_messages_are_stored_under_the_id_the_history_knows_them_by(rig, monkeypatch):
+    ids, prompts = [], []
+
+    async def persist(session_id, role, content, latency=None, message_id=None):
+        ids.append(message_id)
+
+    real = wsmod.llm_service.stream_response
+
+    async def stream(messages, system_prompt=None):
+        prompts.append(system_prompt)
+        async for token in real(messages, system_prompt):
+            yield token
+
+    monkeypatch.setattr(rig.manager, "_persist_message", persist)
+    monkeypatch.setattr(wsmod.llm_service, "stream_response", stream)
+    for q in ("question", "another"):
+        await rig.manager._handle_text_input_inner("s1", q)
+        await _settle(rig.manager)
+    history = rig.manager.session_data["s1"]["messages"]
+    assert [m["id"] for m in history] == ids and len(set(ids)) == 4 and all(ids)
+    # Ours, not the provider's: it rejects fields it does not know.
+    assert all(set(m) == {"role", "content"} for call in rig.llm_calls for m in call)
+    assert all(wsmod.SPOKEN_OUTPUT_RULES in p for p in prompts)
+
+
 async def test_missing_avatar_image_closes_the_turn_out(rig):
     """Returning silently left the client's spinner up indefinitely."""
     rig.manager.session_data["s1"]["avatar_image_local"] = None
@@ -445,6 +536,47 @@ async def test_a_reconnect_closes_the_old_socket_and_survives_its_teardown(rig, 
     assert rig.manager.active_connections.get("s1") is new, "the new connection was torn down"
     assert new.closed_with is None
     assert "s1" in rig.manager.session_data
+
+
+async def test_a_slow_teardown_does_not_take_the_new_connections_files(rig, monkeypatch, tmp_path):
+    """
+    The temp dir was the session's, so an old socket still closing deleted it
+    from under the first turn of the connection that had replaced it.
+    """
+
+    async def no_load(session_id):
+        return None
+
+    monkeypatch.setattr(rig.manager, "_load_session_data", no_load)
+    m = rig.manager
+
+    def write_file():
+        d = wsmod._private_session_dir("s1", m.session_data["s1"])
+        (d / "input.webm").write_bytes(b"x")
+        return d
+
+    class SlowToClose(FakeWS):
+        async def close(self, code=1000):
+            await asyncio.sleep(0.1)
+
+    first, second, third = SlowToClose(), FakeWS(), FakeWS()
+    await m.connect("s1", first, user_id="u1")
+    old_dir = write_file()
+    teardown = asyncio.create_task(m.disconnect("s1", first))
+    await asyncio.sleep(0.02)
+    await m.connect("s1", second, user_id="u1")
+    new_dir = write_file()
+    await teardown
+    assert not old_dir.exists()
+    assert (new_dir / "input.webm").exists(), "the new connection's file was deleted"
+
+    # A superseded connection never reaches that teardown; its files go too.
+    await m.connect("s1", third, user_id="u1")
+    last_dir = write_file()
+    await _settle(m)
+    assert not new_dir.exists() and last_dir.exists()
+    await m.disconnect("s1", third)
+    assert not list(tmp_path.glob("avatar-session-*"))
 
 
 async def test_a_reconnect_cancels_the_turn_still_streaming_to_the_old_socket(rig, monkeypatch):
@@ -1703,7 +1835,7 @@ async def test_an_utterance_from_the_stream_microphone_is_a_normal_turn(rig, mic
     rest = [x["type"] for x in sent[5:]]
     assert rest[0] == "status" and "token" in rest and "message" in rest
     assert rest[-1] == "video_chunk_end" and "video_chunk" in rest
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "what the user said"},
         {"role": "assistant", "content": "A reply."},
     ]
@@ -2207,7 +2339,7 @@ async def test_speech_that_resumes_before_the_transcript_is_one_turn_with_all_th
     assert _of(rig, "transcription") == [{"type": "transcription", "text": "first second"}]
     # No reply was cut, so none is announced as cut; and nothing was refused.
     assert not _of(rig, "interrupted") and not _of(rig, "error")
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "first second"},
         {"role": "assistant", "content": "Answer."},
     ]
@@ -2487,7 +2619,7 @@ async def test_mic_off_leaves_a_turn_whose_words_were_shown(rig, mic):
     await m.handle_mic("s1", False)
     assert m._active_turns.get("s1") is turn and not turn.cancelling()
     await mic.turn()
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "what the user said"},
         {"role": "assistant", "content": "A reply that takes a moment."},
     ]

@@ -136,15 +136,19 @@ export function AuthModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-gray-25 backdrop-blur-md"
+      // Centred by the card's auto margins, not by the flex container: that
+      // way a card taller than the screen starts at its top and scrolls,
+      // where a centred one is cut off at both ends. Above the nav (z-50),
+      // which would otherwise cover the top of it.
+      className="fixed inset-0 z-[60] flex overflow-y-auto overscroll-contain bg-gray-25 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
       aria-describedby="auth-modal-desc"
     >
-      <div ref={dialogRef} className="w-full max-w-md mx-4 card rounded-2xl p-8 shadow-lg animate-scale-in">
+      <div ref={dialogRef} className="card m-auto w-full max-w-md animate-scale-in rounded-2xl p-5 shadow-lg sm:p-8">
         {/* Logo */}
-        <div className="flex flex-col items-center gap-3 mb-8">
+        <div className="flex flex-col items-center gap-3 mb-6 sm:mb-8">
           <div className="flex h-12 w-12 items-center justify-center rounded-lg bg-ink">
             <Sparkles size={22} className="text-white" aria-hidden="true" />
           </div>

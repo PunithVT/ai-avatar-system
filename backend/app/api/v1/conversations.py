@@ -1,9 +1,9 @@
 import logging
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.users import require_current_user
@@ -11,10 +11,13 @@ from app.database import get_db
 from app.models import Conversation, Message, Session, User
 from app.schemas import ConversationResponse
 from app.services.llm import llm_service
+from app.user_limits import ConcurrentLimit
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_summarize_limit = ConcurrentLimit(2)
 
 
 async def _get_owned_session(session_id: str, uid: str, db: AsyncSession) -> Session:
@@ -52,17 +55,28 @@ async def _attach_live_counts(conversations: list[Conversation], db: AsyncSessio
 async def list_conversations(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
+    session_id: Optional[List[str]] = Query(None, max_length=200),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_current_user),
 ):
-    """List conversations for the current user (joined via session)."""
+    """
+    List conversations for the current user (joined via session).
+
+    `session_id` (repeatable) keeps those of the given sessions. The two lists
+    are not in the same order, so paging both side by side would leave some
+    sessions on a page without their title.
+    """
     try:
         uid = current_user.id
-        result = await db.execute(
+        query = (
             select(Conversation)
             .join(Session, Conversation.session_id == Session.id)
             .where(Session.user_id == uid)
-            .order_by(Conversation.created_at.desc())
+        )
+        if session_id:
+            query = query.where(Conversation.session_id.in_(session_id))
+        result = await db.execute(
+            query.order_by(Conversation.created_at.desc(), Conversation.id.desc())
             .offset(skip)
             .limit(limit)
         )
@@ -266,11 +280,19 @@ async def summarize_conversation(
         )
         from app.services.llm import LLMAuthError, LLMError, LLMRateLimited, LLMUnavailable
 
+        summarised = {m.id: m.content for m in messages}
+        session_id = conversation.session_id
+
+        # The provider can take a minute to answer. Holding the connection
+        # meanwhile let a few dozen of these requests drain the pool and stop
+        # every other user's API calls.
+        await db.commit()
         try:
-            summary = await llm_service.generate_response(
-                messages=[{"role": "user", "content": summary_prompt}],
-                system_prompt="You write concise neutral summaries.",
-            )
+            with _summarize_limit.slot(current_user.id):
+                summary = await llm_service.generate_response(
+                    messages=[{"role": "user", "content": summary_prompt}],
+                    system_prompt="You write concise neutral summaries.",
+                )
         except LLMRateLimited:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -293,8 +315,34 @@ async def summarize_conversation(
                 detail="Summary service error",
             )
 
-        conversation.summary = (summary or "").strip()
+        result = await db.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(summary=(summary or "").strip())
+        )
         await db.commit()
+        if not result.rowcount:  # deleted while the summary was being written
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found"
+            )
+
+        # A message edited or deleted meanwhile is in this summary as it was,
+        # and the avatar would go on knowing it. Checked after storing: a
+        # change made later than this clears the stored summary itself (see
+        # message_changed), one made earlier is seen here.
+        rows = await db.execute(
+            select(Message.id, Message.content).where(Message.session_id == session_id)
+        )
+        current = {row.id: row.content for row in rows}
+        if any(current.get(id_) != content for id_, content in summarised.items()):
+            await db.execute(
+                update(Conversation).where(Conversation.id == conversation_id).values(summary=None)
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The conversation changed while it was being summarized — try again",
+            )
         await db.refresh(conversation)
         logger.info(f"Conversation {conversation_id} summarized ({len(messages)} msgs)")
         return conversation

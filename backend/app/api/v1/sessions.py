@@ -1,15 +1,15 @@
 import logging
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.users import require_current_user
 from app.database import get_db
-from app.models import Avatar, Message, Session, User
+from app.models import Avatar, Conversation, Message, Session, User
 from app.schemas import SessionCreate, SessionResponse
 from app.services.storage import storage_service
 from app.websocket import websocket_manager
@@ -71,17 +71,38 @@ async def create_session(
 async def list_sessions(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
+    q: Optional[str] = Query(None, max_length=200),
+    include_empty: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_current_user),
 ):
-    """List sessions belonging to the current user."""
+    """
+    List sessions belonging to the current user, newest first.
+
+    `q` keeps those whose avatar name, conversation title or id contains it.
+    `include_empty=false` leaves out sessions nothing was ever said in: one is
+    created each time a chat is opened, and they crowd real ones out of a page.
+    """
     try:
+        query = select(Session).where(Session.user_id == current_user.id)
+        if not include_empty:
+            # A conversation row counts too. It can outlive its messages (each
+            # can be deleted singly), and hiding it would leave its title and
+            # summary stored with no way to delete them.
+            query = query.where(or_(Session.messages.any(), Session.conversations.any()))
+        term = (q or "").strip()
+        if term:
+            query = query.where(
+                or_(
+                    Session.id.icontains(term, autoescape=True),
+                    Session.avatar.has(Avatar.name.icontains(term, autoescape=True)),
+                    Session.conversations.any(Conversation.title.icontains(term, autoescape=True)),
+                )
+            )
         result = await db.execute(
-            select(Session)
-            .where(Session.user_id == current_user.id)
-            .offset(skip)
-            .limit(limit)
-            .order_by(Session.started_at.desc())
+            # The id breaks ties: without it, rows with equal timestamps may
+            # change places between two pages and be skipped or repeated.
+            query.order_by(Session.started_at.desc(), Session.id.desc()).offset(skip).limit(limit)
         )
         return result.scalars().all()
     except Exception as e:

@@ -97,6 +97,8 @@ export function useChatSocket(handlers: Handlers): ChatSocket {
               }
             },
           )
+        } else if (reason === 'deactivated') {
+          toast.error('Your account has been deactivated.')
         } else if (reason === 'lost') {
           toast.error('Lost connection to avatar.')
         }

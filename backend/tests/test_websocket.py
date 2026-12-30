@@ -17,55 +17,43 @@ import asyncio
 
 import pytest
 
+from app.services.speech_text import MAX_CHUNK_LEN, SpeechChunker
 from app.websocket import (
-    _CLAUSE_RE,
-    _MAX_CHUNK_CHARS,
-    _MIN_FIRST_CHUNK_LEN,
-    _MIN_SENTENCE_LEN,
-    _SENTENCE_RE,
     MAX_TEXT_INPUT_LEN,
     ConnectionManager,
-    _drain_chunks,
 )
 
 # ── chunker (first-frame latency) ───────────────────────────────────────────
 
 
-def test_drain_chunks_emits_at_clause_for_first_fragment():
-    """A clause boundary ships the opening fragment before the sentence ends."""
-    buf = "Sure thing, let me look that up for you right now."
-    chunks, rest = _drain_chunks(buf, _CLAUSE_RE, _MIN_FIRST_CHUNK_LEN, _MAX_CHUNK_CHARS)
-    # "Sure thing," is >= 12 chars → emitted at the comma, not the period.
+def test_chunker_emits_at_clause_for_first_fragment():
+    """The opening clause (comma) should ship before a full sentence ends."""
+    chunks = SpeechChunker().feed("Sure thing, let me look that up for you right now.")
+    # "Sure thing," is >= 10 chars → emitted at the comma, not the period.
     assert chunks
     assert chunks[0].startswith("Sure thing,")
 
 
-def test_drain_chunks_never_drops_text():
+def test_chunker_never_drops_text():
     """Short leading fragments merge forward rather than being discarded."""
     buf = "Hi, the answer is 42 and that is final."
-    chunks, rest = _drain_chunks(buf, _CLAUSE_RE, _MIN_FIRST_CHUNK_LEN, _MAX_CHUNK_CHARS)
-    reassembled = " ".join(chunks)
-    if rest.strip():
-        reassembled = (reassembled + " " + rest).strip()
-    for word in ["Hi,", "answer", "42", "final."]:
-        assert word in reassembled
+    c = SpeechChunker()
+    assert "".join(c.feed(buf) + c.flush()) == buf
 
 
-def test_drain_chunks_force_flush_runon():
+def test_chunker_force_flushes_a_runon():
     """A long run-on with no punctuation is cut at a space, not held forever."""
     buf = "word " * 60  # 300 chars, no sentence punctuation
-    chunks, rest = _drain_chunks(buf, _SENTENCE_RE, _MIN_SENTENCE_LEN, _MAX_CHUNK_CHARS)
+    chunks = SpeechChunker().feed(buf)
     assert chunks  # something was force-flushed
-    assert all(len(c) <= _MAX_CHUNK_CHARS for c in chunks)
+    assert all(len(c) <= MAX_CHUNK_LEN and c.endswith("word") for c in chunks)
 
 
-def test_drain_chunks_holds_incomplete_buffer():
+def test_chunker_holds_incomplete_text():
     """With no boundary and under the cap, nothing is emitted yet."""
-    chunks, rest = _drain_chunks(
-        "partial thought with no end", _SENTENCE_RE, _MIN_SENTENCE_LEN, _MAX_CHUNK_CHARS
-    )
-    assert chunks == []
-    assert rest == "partial thought with no end"
+    c = SpeechChunker()
+    assert c.feed("partial thought with no end") == []
+    assert c.flush() == ["partial thought with no end"]
 
 
 class FakeWebSocket:

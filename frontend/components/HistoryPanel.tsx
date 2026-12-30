@@ -1,27 +1,21 @@
 'use client'
 
-import { useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useState } from 'react'
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Clock, MessageCircle, Trash2, Play, RefreshCw, Search, Loader2,
   Download, Pencil, Check, X, Sparkles, CloudOff,
 } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import { api } from '@/lib/api'
-import type { ChatMessage, SessionSummary, Avatar } from '@/lib/types'
+import { errorMessage } from '@/lib/errors'
+import { fetchHistoryPage, mergeHistoryPages } from '@/lib/historyPages'
+import { isImeKey } from '@/lib/ime'
+import type { ChatMessage, Avatar } from '@/lib/types'
 
 interface HistoryPanelProps {
   /** Called when the user clicks "Open" — receives the avatar to resume against. */
   onResume: (avatarId: string, sessionId: string) => void
-}
-
-interface ConversationSummary {
-  id: string
-  session_id: string
-  title: string | null
-  summary?: string | null
-  message_count: number
-  created_at: string
 }
 
 function timeAgo(iso: string): string {
@@ -59,22 +53,31 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
   const [busy, setBusy] = useState<string | null>(null)
   const [summarizingId, setSummarizingId] = useState<string | null>(null)
 
-  const { data: sessions, isLoading, isError, refetch } = useQuery<SessionSummary[]>({
-    queryKey: ['sessions'],
-    queryFn: api.getSessions,
+  // The search runs on the server, so it waits for a pause in the typing.
+  const [search, setSearch] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(query.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [query])
+
+  const {
+    data, isLoading, isError, isPlaceholderData, refetch,
+    hasNextPage, fetchNextPage, isFetchingNextPage, isFetchNextPageError,
+  } = useInfiniteQuery({
+    queryKey: ['history', search],
+    queryFn: ({ pageParam }) => fetchHistoryPage(pageParam, search),
+    initialPageParam: 0,
+    getNextPageParam: (last, _pages, lastParam) => (last.hasMore ? lastParam + 1 : undefined),
+    placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
-    refetchInterval: 30_000,
+    // A refetch repeats every page that has been loaded, so the automatic one
+    // stops once there is more than the first.
+    refetchInterval: (q) => ((q.state.data?.pages.length ?? 0) > 1 ? false : 30_000),
   })
 
   const { data: avatars } = useQuery<Avatar[]>({
     queryKey: ['avatars'],
     queryFn: api.getAvatars,
-    refetchOnWindowFocus: false,
-  })
-
-  const { data: conversations } = useQuery<ConversationSummary[]>({
-    queryKey: ['conversations'],
-    queryFn: api.listConversations,
     refetchOnWindowFocus: false,
   })
 
@@ -84,26 +87,8 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
     return m
   }, [avatars])
 
-  const convoBySession = useMemo(() => {
-    const m: Record<string, ConversationSummary> = {}
-    for (const c of conversations || []) {
-      // If a session has multiple conversations, keep the most recent (first because backend sorts desc)
-      if (!m[c.session_id]) m[c.session_id] = c
-    }
-    return m
-  }, [conversations])
-
-  const filtered = useMemo(() => {
-    const list = sessions || []
-    if (!query.trim()) return list
-    const q = query.toLowerCase()
-    return list.filter(s => {
-      const av = avatarMap[s.avatar_id]
-      const convo = convoBySession[s.id]
-      const hay = `${av?.name || ''} ${convo?.title || ''} ${s.id}`.toLowerCase()
-      return hay.includes(q)
-    })
-  }, [sessions, avatarMap, convoBySession, query])
+  const { sessions, conversationBySession } = useMemo(() => mergeHistoryPages(data?.pages ?? []), [data])
+  const isSearching = isPlaceholderData || query.trim() !== search
 
   const toggleExpand = async (sessionId: string) => {
     if (expandedId === sessionId) {
@@ -136,8 +121,7 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
         return next
       })
       if (expandedId === sessionId) setExpandedId(null)
-      queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      queryClient.invalidateQueries({ queryKey: ['conversations'] })
+      queryClient.invalidateQueries({ queryKey: ['history'] })
     } catch {
       toast.error('Could not delete conversation')
     } finally {
@@ -163,9 +147,9 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
     try {
       await api.summarizeConversation(convId)
       toast.success('Summary generated', { icon: '✨' })
-      queryClient.invalidateQueries({ queryKey: ['conversations'] })
-    } catch {
-      toast.error('Could not summarize — backend or LLM unavailable')
+      queryClient.invalidateQueries({ queryKey: ['history'] })
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not summarize — backend or LLM unavailable'))
     } finally {
       setSummarizingId(null)
     }
@@ -189,7 +173,7 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
       toast.success('Renamed')
       setRenameTarget(null)
       setRenameValue('')
-      queryClient.invalidateQueries({ queryKey: ['conversations'] })
+      queryClient.invalidateQueries({ queryKey: ['history'] })
     } catch {
       toast.error('Could not rename')
     } finally {
@@ -216,16 +200,20 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search by avatar name, conversation title, or session id…"
-          className="input-field pl-11"
+          className="input-field pl-11 pr-10"
           aria-label="Search conversations"
+          maxLength={200}
         />
+        {isSearching && (
+          <Loader2 size={15} className="absolute right-4 top-1/2 -mt-2 animate-spin text-gray-400" aria-hidden="true" />
+        )}
       </div>
 
       {isLoading ? (
         <div className="flex items-center justify-center py-16">
           <Loader2 size={28} className="animate-spin text-primary-600" />
         </div>
-      ) : isError && !sessions ? (
+      ) : isError && !data ? (
         // Distinguish "the request failed" from "you have no history".
         <div className="card flex flex-col items-center justify-center gap-4 py-16 text-center" role="alert">
           <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-error-600/20 bg-error-50">
@@ -240,23 +228,23 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
             Retry
           </button>
         </div>
-      ) : filtered.length === 0 ? (
+      ) : sessions.length === 0 ? (
         <div className="card flex flex-col items-center justify-center py-16 gap-4 text-center">
           <div className="w-16 h-16 rounded-2xl bg-gray-100 flex items-center justify-center border border-gray-200">
             <MessageCircle size={28} className="text-gray-500" />
           </div>
           <div>
-            <p className="text-gray-900 font-medium">{query ? 'No matches' : 'No conversations yet'}</p>
+            <p className="text-gray-900 font-medium">{isSearching ? 'Searching…' : search ? 'No matches' : 'No conversations yet'}</p>
             <p className="text-gray-500 text-sm mt-1">
-              {query ? 'Nothing matches that search.' : 'Start a chat with an avatar to see it here.'}
+              {isSearching ? 'Looking through all your conversations.' : search ? 'Nothing matches that search.' : 'Start a chat with an avatar to see it here.'}
             </p>
           </div>
         </div>
       ) : (
         <div className="space-y-3">
-          {filtered.map((s) => {
+          {sessions.map((s) => {
             const av = avatarMap[s.avatar_id]
-            const convo = convoBySession[s.id]
+            const convo = conversationBySession[s.id]
             const isExpanded = expandedId === s.id
             const msgs = messagesById[s.id]
             const isRenaming = renameTarget?.sessionId === s.id
@@ -286,6 +274,7 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
                           value={renameValue}
                           onChange={(e) => setRenameValue(e.target.value)}
                           onKeyDown={(e) => {
+                            if (isImeKey(e)) return
                             if (e.key === 'Enter') handleSaveRename()
                             if (e.key === 'Escape') { setRenameTarget(null); setRenameValue('') }
                           }}
@@ -430,6 +419,17 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
               </div>
             )
           })}
+          {hasNextPage && !isPlaceholderData && (
+            <div className="flex flex-col items-center gap-2 pt-3">
+              <button onClick={() => fetchNextPage()} disabled={isFetchingNextPage} className="btn-secondary">
+                {isFetchingNextPage && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
+                {isFetchingNextPage ? 'Loading…' : 'Load more'}
+              </button>
+              {isFetchNextPageError && !isFetchingNextPage && (
+                <p className="text-sm text-error-700" role="alert">Couldn&apos;t load more. Try again.</p>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

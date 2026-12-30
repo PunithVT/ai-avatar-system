@@ -7,7 +7,23 @@ from pydantic_settings import BaseSettings
 # Resolve .env path relative to this file's location (always project root)
 _ENV_FILE = str(Path(__file__).resolve().parent.parent.parent / ".env")
 
-_WEAK_SECRETS = {"change-this-secret-key", "change-this-jwt-secret", "change-this-jwt-secret-key"}
+# How the stand-ins for a signing key in our example files and docs begin.
+# Several are 32+ characters long, so the length check alone lets them through
+# — and anyone who has read the repository can sign tokens with them. "$(" is
+# a shell command pasted into .env, where nothing evaluates it.
+# scripts/generate_secrets.sh replaces values matching this same list.
+_PLACEHOLDER_SECRET_PREFIXES = (
+    "generate-with",
+    "replace_with",
+    "your-",
+    "your_",
+    "change-this",
+    "change_this",
+    "$(",
+)
+# 32 random hex digits have ~14 different characters; "aaaa…" or "1212…" is a
+# hand-typed filler.
+_MIN_DISTINCT_SECRET_CHARS = 6
 
 
 class Settings(BaseSettings):
@@ -332,7 +348,10 @@ class Settings(BaseSettings):
     # Guest accounts. "Continue as Guest" mints a real (anonymous) user row
     # so the ordinary per-user ownership checks scope a guest's data to just
     # that guest. They are disposable: the daily cleanup task deletes guest
-    # users whose sessions have all been idle longer than this.
+    # users who have done nothing at all for longer than this. A guest cannot
+    # sign in again, so their token has to outlive the account: it lasts at
+    # least this long plus a day (see guest_token_hours) and is renewed while
+    # the app is in use.
     GUEST_ACCOUNTS_ENABLED: bool = True
     GUEST_RETENTION_HOURS: int = 48
 
@@ -345,6 +364,12 @@ class Settings(BaseSettings):
     # Rate Limiting
     RATE_LIMIT_PER_MINUTE: int = 60
     RATE_LIMIT_PER_HOUR: int = 1000
+    # Sign-in, registration and "Continue as Guest" have a bucket of their
+    # own, always per IP address, so neither guessing passwords nor minting
+    # guests can be spread over tokens. Roomy enough for an office behind one
+    # address.
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 30
+    AUTH_RATE_LIMIT_PER_HOUR: int = 300
 
     # Load the speech and lip-sync models when the server starts instead of on
     # the first turn. Off by default so development restarts stay quick; turn
@@ -398,6 +423,15 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:3000"
     BACKEND_URL: str = "http://localhost:8000"
 
+    @property
+    def guest_token_hours(self) -> int:
+        """
+        Lifetime of a guest's token and cookie. The extra day covers the
+        sweep, which runs daily: a guest is never locked out of an account
+        that still exists and could still be renewed.
+        """
+        return max(self.JWT_EXPIRATION_HOURS, self.GUEST_RETENTION_HOURS + 24)
+
     @field_validator("CORS_ORIGINS", "ALLOWED_EXTENSIONS", mode="before")
     @classmethod
     def _split_comma_separated(cls, value):
@@ -445,12 +479,22 @@ class Settings(BaseSettings):
             ("SECRET_KEY", self.SECRET_KEY),
             ("JWT_SECRET_KEY", self.JWT_SECRET_KEY),
         ):
-            if value in _WEAK_SECRETS:
+            value = value.strip()
+            if value.lower().startswith(_PLACEHOLDER_SECRET_PREFIXES):
                 raise ValueError(
-                    f"{field} is set to an insecure default — set a strong random value in .env"
+                    f"{field} is still a placeholder — generate a random value with: "
+                    "openssl rand -hex 32"
                 )
             if len(value) < 32:
-                raise ValueError(f"{field} must be at least 32 characters")
+                raise ValueError(
+                    f"{field} must be at least 32 characters — generate one with: "
+                    "openssl rand -hex 32"
+                )
+            if len(set(value)) < _MIN_DISTINCT_SECRET_CHARS:
+                raise ValueError(
+                    f"{field} is too repetitive to be secret — generate a random value "
+                    "with: openssl rand -hex 32"
+                )
         return self
 
     model_config = {

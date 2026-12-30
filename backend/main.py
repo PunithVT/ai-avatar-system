@@ -20,14 +20,15 @@ from app.logging_config import configure_logging
 from app.middleware.rate_limiter import RateLimitMiddleware
 from app.middleware.security import RequestLoggingMiddleware, SecurityHeadersMiddleware
 from app.models import Session as SessionModel
+from app.models import User
 from app.services.cache import cache_service
 from app.services.storage import storage_service
 from app.services.streaming_stt import streaming_mode, streaming_stt
 from app.services.turn_taking import turn_detection_mode, turn_taking_installed
 from app.services.webrtc import WEBRTC_AVAILABLE, media_descriptor, mic_enabled, webrtc_enabled
 from app.telemetry import init_telemetry
-from app.tokens import subject_from_token
-from app.websocket import websocket_manager
+from app.tokens import identity_from_token
+from app.websocket import WS_CLOSE_DEACTIVATED, websocket_manager
 
 # Configure logging FIRST — every import below may log on module load.
 configure_logging()
@@ -372,9 +373,11 @@ async def health_check(response: Response):
 # when "this conversation was deleted" and "the database hiccuped" both looked
 # like "your login expired", the client signed the user out — and a guest,
 # whose token is their only way back into the account, lost it for good.
-WS_CLOSE_UNAUTHENTICATED = 4401  # no token, or a token that does not verify
+WS_CLOSE_UNAUTHENTICATED = 4401  # no token, or one that is invalid or revoked
 WS_CLOSE_SESSION_UNAVAILABLE = 4404  # no such session, or not the caller's
 WS_CLOSE_INTERNAL_ERROR = 1011  # we failed to check; safe to retry
+# (WS_CLOSE_DEACTIVATED, 4403, also refuses a handshake; it lives with the
+# manager because it closes sockets that are already open as well.)
 
 
 async def _ws_handshake(session_id: str, token: str | None) -> tuple[str | None, int]:
@@ -386,21 +389,30 @@ async def _ws_handshake(session_id: str, token: str | None) -> tuple[str | None,
     `demo-user`, but sessions can no longer be created anonymously, so nothing
     can resolve to that identity.
     """
-    user_id = subject_from_token(token) if token else None
-    if not user_id:
+    identity = identity_from_token(token) if token else None
+    if identity is None or not identity.user_id:
         return None, WS_CLOSE_UNAUTHENTICATED
     try:
         async with AsyncSessionLocal() as db:
-            result = await db.execute(select(SessionModel).where(SessionModel.id == session_id))
-            sess = result.scalar_one_or_none()
+            result = await db.execute(
+                select(SessionModel.user_id, User.is_active, User.token_version)
+                .join(User, User.id == SessionModel.user_id)
+                .where(SessionModel.id == session_id)
+            )
+            row = result.one_or_none()
     except Exception as e:
         logger.error(f"WS session verification failed: {e}")
         return None, WS_CLOSE_INTERNAL_ERROR
     # Unknown and not-yours are deliberately the same answer: telling them
     # apart would confirm to a stranger that a session id exists.
-    if sess is None or sess.user_id != user_id:
+    if row is None or row.user_id != identity.user_id:
         return None, WS_CLOSE_SESSION_UNAVAILABLE
-    return user_id, 0
+    # A password change since this token was issued revoked it.
+    if row.token_version != identity.version:
+        return None, WS_CLOSE_UNAUTHENTICATED
+    if not row.is_active:
+        return None, WS_CLOSE_DEACTIVATED
+    return identity.user_id, 0
 
 
 async def _verify_ws_session(session_id: str, token: str | None) -> str | None:

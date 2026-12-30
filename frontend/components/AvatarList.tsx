@@ -165,7 +165,7 @@ export function AvatarList({ selectedAvatar, onSelectAvatar }: AvatarListProps) 
                     onClick={() => onSelectAvatar(avatar.id)}
                     aria-pressed={isSelected}
                     aria-label={`Select avatar ${avatar.name}`}
-                    className="absolute inset-0 z-10 rounded-xl focus-visible:ring-inset"
+                    className="absolute inset-0 z-10 rounded-xl focus-visible:-outline-offset-2"
                   />
                   {/* Image */}
                   <div className="aspect-square relative bg-gray-100 overflow-hidden">

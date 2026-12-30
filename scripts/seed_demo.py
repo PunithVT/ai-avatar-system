@@ -4,26 +4,36 @@ Seed demo avatars (and optionally demo voices) so a fresh install gets a
 "talk to an avatar" moment in under two minutes — no photo hunting required.
 
 Usage:
-    python scripts/seed_demo.py                 # 3 demo avatars
+    python scripts/seed_demo.py                 # 3 demo avatars, new account
+    python scripts/seed_demo.py --email me@example.com --password '...'
+                                                # into this account (created if
+                                                # it does not exist)
+    python scripts/seed_demo.py --token "$JWT"  # into the account it belongs to
     python scripts/seed_demo.py --with-voices   # + a cloned demo voice each
     python scripts/seed_demo.py --api http://localhost:8000
-    python scripts/seed_demo.py --token "$JWT"  # seed into a real account
 
-With no --token the script claims a throwaway guest account and seeds into
-that, so it works against a fresh install with no signup step.
+Avatars are visible only to the account that owns them, so by default the
+script creates a demo account with a random password and prints both: sign in
+with them to see the avatars. Run it again with the same --email/--password
+and it adds only what is missing.
+
+--with-voices needs Chatterbox to be heard; without it replies use a stock
+voice (README -> Voice Cloning).
 
 Avatars use AI-generated faces from thispersondoesnotexist.com (no real
 person, no copyright). If that service is unreachable, a stylized placeholder
 face is generated locally with Pillow instead.
 
-Requires: `pip install requests` (already in backend/requirements.txt — the
-backend venv works: `backend/venv/bin/python scripts/seed_demo.py`).
+Requires `requests`, which is already in the backend's environment:
+    docker compose exec -T backend python - < scripts/seed_demo.py   # Docker
+    backend/venv/bin/python scripts/seed_demo.py                     # manual
 """
 
 from __future__ import annotations
 
 import argparse
 import io
+import secrets
 import sys
 import time
 
@@ -111,16 +121,54 @@ def synthesize_voice_sample() -> bytes | None:
         return None
 
 
+def sign_in(s: requests.Session, api: str, email: str, password: str) -> None:
+    """Sign `s` in to the account, creating it first if it does not exist."""
+
+    def login():
+        # The login form's field is called "username"; what it takes is the email.
+        return s.post(
+            f"{api}/api/v1/users/login",
+            data={"username": email, "password": password},
+            timeout=15,
+        )
+
+    resp = login()
+    if resp.status_code == 401:
+        # A wrong password and an unknown account look the same from outside;
+        # registering tells them apart.
+        created = s.post(
+            f"{api}/api/v1/users/register",
+            json={
+                "email": email,
+                "username": f"demo-{secrets.token_hex(4)}",
+                "password": password,
+            },
+            timeout=15,
+        )
+        if created.status_code == 409:
+            sys.exit(f"{email} already has an account, and this is not its password.")
+        if created.status_code != 201:
+            sys.exit(f"Could not create an account: {created.status_code} {created.text[:300]}")
+        resp = login()
+    if resp.status_code != 200:
+        sys.exit(f"Could not sign in: {resp.status_code} {resp.text[:300]}")
+    s.headers["Authorization"] = f"Bearer {resp.json()['access_token']}"
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--api", default="http://localhost:8000", help="Backend base URL")
     ap.add_argument("--with-voices", action="store_true", help="Also clone a demo voice")
-    ap.add_argument(
-        "--token",
-        default=None,
-        help="Bearer token. Omitted, the script creates a throwaway guest account.",
-    )
+    ap.add_argument("--email", help="Account to seed into; created if it does not exist")
+    ap.add_argument("--password", help="Its password (8 characters or more)")
+    ap.add_argument("--token", help="Bearer token of the account to seed into, instead")
     args = ap.parse_args()
+    if bool(args.email) != bool(args.password):
+        ap.error("--email and --password go together")
+    if args.token and args.email:
+        ap.error("pass either --token or --email/--password, not both")
 
     s = requests.Session()
 
@@ -131,24 +179,19 @@ def main() -> int:
     except Exception as e:
         sys.exit(f"Backend not reachable at {args.api} — is it running? ({e})")
 
-    # Every resource endpoint requires an authenticated identity — there is no
-    # anonymous fallback to a shared demo account any more. With no token
-    # supplied, claim a guest account so the script still works out of the box;
-    # the seeded avatars then belong to that guest and are reaped with it.
+    # Avatars belong to one account and nobody else can see them. This used to
+    # seed a guest account, which cannot be signed in to: the avatars were
+    # created and then never seen by anyone.
+    email, password = args.email, args.password
     if args.token:
         s.headers["Authorization"] = f"Bearer {args.token}"
     else:
-        try:
-            r = s.post(f"{args.api}/api/v1/users/guest", timeout=15)
-            r.raise_for_status()
-            s.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
-            print("Using a throwaway guest account (pass --token to seed a real one)")
-        except Exception as e:
-            sys.exit(
-                f"Could not create a guest account ({e}).\n"
-                f"Either enable guests (GUEST_ACCOUNTS_ENABLED=true) or pass "
-                f"--token with a bearer token from POST /api/v1/users/login."
-            )
+        if not email:
+            # Random, never a fixed default: --api can point at a public server.
+            email = f"demo-{secrets.token_hex(4)}@example.com"
+            password = secrets.token_urlsafe(12)
+        sign_in(s, args.api, email, password)
+        print(f"Signed in as {email}")
 
     existing = {a["name"] for a in s.get(f"{args.api}/api/v1/avatars/", timeout=15).json()}
 
@@ -209,7 +252,15 @@ def main() -> int:
 
         time.sleep(1)  # be polite to the face source
 
-    print("\nDone. Open http://localhost:3000 → Avatars → pick one → Start Conversation.")
+    print("\nDone. Open the app (http://localhost:3000 on a local install).")
+    if args.token:
+        print("Sign in to the account the token belongs to.")
+    else:
+        print("Sign in with:")
+        print(f"  Email:    {email}")
+        # Only what this script made up; the caller knows their own.
+        print(f"  Password: {password if not args.password else '(the one you gave)'}")
+    print("Then: Avatars → pick one → Start Conversation.")
     return 0
 
 

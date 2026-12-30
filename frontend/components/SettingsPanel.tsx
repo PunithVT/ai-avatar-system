@@ -4,13 +4,13 @@ import { useState } from 'react'
 import { Save, Loader2, User, KeyRound, Trash2, UserPlus } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import { api } from '@/lib/api'
-import { useStore } from '@/store/useStore'
+import { useStore, type User as StoredUser } from '@/store/useStore'
 import { errorMessage } from '@/lib/errors'
+import { authAfterUpdate } from '@/lib/profile'
 import { emailProblem, passwordProblem as passwordRuleProblem, usernameProblem } from '@/lib/validation'
 
 export function SettingsPanel() {
   const user = useStore((s) => s.user)
-  const token = useStore((s) => s.token)
   const setAuth = useStore((s) => s.setAuth)
   const clearAuth = useStore((s) => s.clearAuth)
 
@@ -23,10 +23,22 @@ export function SettingsPanel() {
   const [username, setUsername] = useState(isGuest ? '' : user?.username || '')
   const [email, setEmail] = useState(isGuest ? '' : user?.email || '')
   const [currentPassword, setCurrentPassword] = useState('')
+  // Asked for again beside the email. Its own value, so that what is typed in
+  // one form does not appear in the other.
+  const [emailPassword, setEmailPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [savingProfile, setSavingProfile] = useState(false)
   const [savingPassword, setSavingPassword] = useState(false)
+
+  const emailChanged = !isGuest && email.trim() !== '' && email.trim() !== user?.email
+
+  /** Adopt the updated profile and, after a password change, the new token. */
+  const applyUpdate = (response: StoredUser & { access_token?: string | null }) => {
+    // Read now, not at render: a guest's token may have been renewed since.
+    const next = authAfterUpdate(useStore.getState().token, response)
+    if (next.token) setAuth(next.token, next.user)
+  }
 
   const passwordProblem = (): string | null => {
     const rule = passwordRuleProblem(newPassword)
@@ -41,7 +53,7 @@ export function SettingsPanel() {
       const update: Record<string, string> = {}
       if (fullName !== (user?.full_name || '')) update.full_name = fullName
       if (username && username !== user?.username) update.username = username
-      if (email && email !== user?.email) update.email = email
+      if (emailChanged) update.email = email.trim()
       if (Object.keys(update).length === 0) {
         toast('Nothing to update', { icon: 'ℹ️' })
         return
@@ -54,8 +66,17 @@ export function SettingsPanel() {
         toast.error(invalid)
         return
       }
-      const updated = await api.updateProfile(update)
-      if (token) setAuth(token, updated)
+      if (emailChanged) {
+        if (!emailPassword) {
+          toast.error('Enter your current password to change your email')
+          return
+        }
+        update.current_password = emailPassword
+      }
+      applyUpdate(await api.updateProfile(update))
+      setEmailPassword('')
+      // As the server stored it, or the field would still count as changed.
+      if (update.email) setEmail(useStore.getState().user?.email ?? update.email)
       toast.success('Profile updated')
     } catch (err: unknown) {
       toast.error(errorMessage(err, 'Could not save profile'))
@@ -72,7 +93,7 @@ export function SettingsPanel() {
     }
     setSavingPassword(true)
     try {
-      await api.updateProfile({ password: newPassword, current_password: currentPassword })
+      applyUpdate(await api.updateProfile({ password: newPassword, current_password: currentPassword }))
       setCurrentPassword('')
       setNewPassword('')
       setConfirmPassword('')
@@ -105,8 +126,7 @@ export function SettingsPanel() {
       const update: Parameters<typeof api.updateProfile>[0] = { email: email.trim(), password: newPassword }
       if (username.trim()) update.username = username.trim()
       if (fullName.trim()) update.full_name = fullName.trim()
-      const updated = await api.updateProfile(update)
-      if (token) setAuth(token, updated)
+      applyUpdate(await api.updateProfile(update))
       setNewPassword('')
       setConfirmPassword('')
       toast.success('Account created — your data is saved', { icon: '🎉' })
@@ -248,6 +268,26 @@ export function SettingsPanel() {
               {nameField}
               {usernameField}
               {emailField}
+              {emailChanged && (
+                <div className="space-y-1.5 md:col-span-2">
+                  <label htmlFor="settings-email-password" className="text-sm font-medium text-gray-700">
+                    Current password
+                  </label>
+                  <input
+                    id="settings-email-password"
+                    type="password"
+                    value={emailPassword}
+                    onChange={(e) => setEmailPassword(e.target.value)}
+                    className="input-field"
+                    placeholder="Your current password"
+                    autoComplete="current-password"
+                    aria-describedby="settings-email-password-hint"
+                  />
+                  <p id="settings-email-password-hint" className="text-xs text-gray-500">
+                    Needed to change the email you sign in with.
+                  </p>
+                </div>
+              )}
             </div>
             <button
               onClick={saveProfile}

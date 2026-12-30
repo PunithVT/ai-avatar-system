@@ -2,6 +2,11 @@
 # docker-compose.yml for a plain `docker compose up`, and NOT when files are
 # named explicitly with -f — which is how production is started. So nothing
 # here can reach a production deployment.
+#
+# env_file passes everything in .env to the containers. It used to be an
+# explicit allowlist of 13 keys, which silently dropped most of the settings
+# the app defines: changing AVATAR_ENGINE or LLM_PROVIDER in .env simply had no
+# effect in the container, with no error to explain why.
 
 services:
   postgres:
@@ -13,6 +18,7 @@ services:
       - "127.0.0.1:6379:6379"
 
   backend:
+    env_file: .env
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -21,6 +27,7 @@ services:
       - ./backend:/app
 
   celery-worker:
+    env_file: .env
     volumes:
       - ./backend:/app
 
@@ -29,5 +36,8 @@ services:
       - "127.0.0.1:3000:3000"
 
   flower:
+    # Flower imports the app, and the app refuses to start without its
+    # secrets — with no env_file this container crash-looped.
+    env_file: .env
     ports:
       - "127.0.0.1:5555:5555"

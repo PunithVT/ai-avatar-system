@@ -3,7 +3,7 @@ import base64
 import json
 import logging
 import os
-import re
+import shutil
 import stat
 import tempfile
 import time
@@ -19,8 +19,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
 from app.media_safety import RecordingTooLong, UndecodableRecording
+from app.schemas import MAX_TEXT_INPUT_LEN
 from app.services.animator import avatar_animator
 from app.services.llm import (
+    DEFAULT_SYSTEM_PROMPT,
+    SPOKEN_OUTPUT_RULES,
     LLMAuthError,
     LLMError,
     LLMRateLimited,
@@ -28,6 +31,7 @@ from app.services.llm import (
     LLMUnavailable,
     llm_service,
 )
+from app.services.speech_text import SpeechChunker, speakable
 from app.services.storage import storage_service
 from app.services.streaming_stt import streaming_stt
 from app.services.stt import stt_service
@@ -45,13 +49,26 @@ _OWNER_ONLY_FILE = stat.S_IRUSR | stat.S_IWUSR  # 0o600
 _OWNER_ONLY_DIR = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR  # 0o700
 
 
-def _private_session_dir(session_id: str) -> Path:
+def _session_dir_path(session_id: str, data: Optional[dict]) -> Path:
     """
-    Return (creating if needed) a per-session subdirectory of TMPDIR with
+    Where a connection keeps its temp files; `data` is its session_data.
+
+    One per CONNECTION, not per session: the teardown of an old socket can
+    outlast the arrival of the one that replaces it, and when both shared a
+    directory it deleted the files of the new connection's first turn.
+    (The avatar-session-* prefix is what cleanup_old_files looks for.)
+    """
+    connection = (data or {}).get("connection_id")
+    return TMPDIR / f"avatar-session-{session_id}{f'-{connection}' if connection else ''}"
+
+
+def _private_session_dir(session_id: str, data: Optional[dict]) -> Path:
+    """
+    Return (creating if needed) a connection's subdirectory of TMPDIR with
     mode 0o700. Anything written inside is invisible to other UNIX users —
     cheaper than chmod'ing each tmp file after creation.
     """
-    d = TMPDIR / f"avatar-session-{session_id}"
+    d = _session_dir_path(session_id, data)
     d.mkdir(mode=_OWNER_ONLY_DIR, exist_ok=True)
     # If the dir already existed with a looser mode, tighten it now.
     try:
@@ -77,63 +94,6 @@ def _write_private_bytes(path: Path, data: bytes) -> None:
         pass
 
 
-# ── chunking thresholds (first-frame latency vs prosody trade-off) ──────────
-# The opening fragment ships at the first CLAUSE boundary (comma/semicolon/
-# colon/dash) once it's long enough, so audio+video start as early as
-# possible. Every chunk after that uses SENTENCE boundaries — fewer TTS
-# calls and smoother prosody for the bulk of the reply.
-_MIN_SENTENCE_LEN = 8
-_MIN_FIRST_CHUNK_LEN = 10  # ship the opening clause fast (~2 words)
-# Force-flush a run-on with no usable punctuation so we never stall waiting
-# for a boundary that may never come.
-_MAX_CHUNK_CHARS = 200
-
-# Boundary regexes. Lookbehind keeps the punctuation attached to the chunk
-# (better TTS prosody than trailing a bare clause).
-_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
-_CLAUSE_RE = re.compile(r"(?<=[.!?,;:—])\s+")
-
-
-def _drain_chunks(buf: str, sep_re: "re.Pattern[str]", min_len: int, max_len: int):
-    """
-    Pull speakable chunks out of an in-progress LLM buffer without ever
-    dropping text. Returns (chunks_ready_to_speak, remaining_buffer).
-
-    A chunk is emitted at a punctuation boundary only once the text up to
-    that boundary is at least `min_len` chars — short leading fragments
-    (e.g. "Hi,") stay in the buffer and merge forward instead of being
-    spoken as their own tiny clip. A run-on longer than `max_len` with no
-    usable boundary is force-flushed at the last space.
-    """
-    chunks: list[str] = []
-
-    # Emit complete punctuation-bounded segments that meet the length bar.
-    while True:
-        emitted = False
-        for m in sep_re.finditer(buf):
-            head = buf[: m.end()].strip()
-            if len(head) >= min_len:
-                chunks.append(head)
-                buf = buf[m.end() :]
-                emitted = True
-                break
-        if not emitted:
-            break
-
-    # Backstop: no punctuation but the buffer is getting long — cut at a space.
-    while len(buf) >= max_len:
-        cut = buf.rfind(" ", 0, max_len)
-        if cut <= 0:
-            break
-        chunks.append(buf[:cut].strip())
-        buf = buf[cut:].lstrip()
-
-    return chunks, buf
-
-
-# Per-message input cap. Long inputs waste LLM tokens and create DoS surface.
-MAX_TEXT_INPUT_LEN = 4000
-
 # Conversation memory cap — keep the most recent N user/assistant pairs.
 # System prompt is stored separately so it survives trimming.
 MAX_CONTEXT_MESSAGES = 60
@@ -153,6 +113,13 @@ TRIM_CONTEXT_TO = 40
 # teardown). Distinct from 1000 so the client knows NOT to reconnect — two
 # tabs reconnecting in response to each other would never stop.
 WS_CLOSE_SUPERSEDED = 4409
+# The account was deactivated. Not 4401: the client signs out on that, and a
+# guest who is signed out has lost the account even if it is reactivated.
+WS_CLOSE_DEACTIVATED = 4403
+# The token this socket was opened with has been revoked. Deliberately a
+# standard code the client answers by reconnecting: the user who changed their
+# password has a new token and carries on; a stolen one fails the handshake.
+WS_CLOSE_REAUTHENTICATE = 1012
 
 # WebRTC signalling bounds. A browser's audio+video offer with every candidate
 # inlined is 3-6 KB; 64 KB is far past any real one and still small enough to
@@ -320,22 +287,26 @@ def _llm_error_message(exc: LLMError) -> str:
 _MEMORY_PREAMBLE = "Earlier in this same conversation (summarised):"
 
 
-def _compose_system_prompt(base: Optional[str], summary: Optional[str]) -> Optional[str]:
+def _compose_system_prompt(base: Optional[str], summary: Optional[str]) -> str:
     """
-    Fold a conversation summary into the avatar's system prompt.
+    The system prompt for a live turn: the avatar's persona (or the default
+    one), how to write for speech, and the conversation summary if any.
+
+    Built here, for every provider and whether or not there is a persona:
+    left to the provider code, OpenAI-compatible models were sent no prompt at
+    all, and any persona or summary replaced the one line that said the reply
+    would be spoken. The internal summarisation calls keep their own prompt.
 
     Kept pure so the composition can be tested without a websocket, an LLM or a
     database — the parts most likely to be wrong here are ordering and what
     happens when either half is missing.
     """
-    if not summary:
-        return base
-    memory_block = f"{_MEMORY_PREAMBLE}\n{summary}"
-    if not base:
-        return memory_block
     # Persona first: it governs how the avatar speaks, and burying it under a
     # wall of recalled context makes models drift off-character.
-    return f"{base}\n\n{memory_block}"
+    parts = [base or DEFAULT_SYSTEM_PROMPT, SPOKEN_OUTPUT_RULES]
+    if summary:
+        parts.append(f"{_MEMORY_PREAMBLE}\n{summary}")
+    return "\n\n".join(parts)
 
 
 def _llm_view(messages: List[dict]) -> List[dict]:
@@ -353,7 +324,8 @@ def _llm_view(messages: List[dict]) -> List[dict]:
     Providers differ in how strictly they reject those shapes, and a rejection
     is permanent for the session — every later turn carries the same history.
     So leading assistant messages are dropped and consecutive messages from
-    the same role are merged. The stored history is left untouched.
+    the same role are merged. Only the role and the text go in: the entries
+    also carry ids and flags of ours. The stored history is left untouched.
     """
     view: List[dict] = []
     for m in messages:
@@ -416,6 +388,10 @@ class ConnectionManager:
         # Per session: a callable that records the in-flight turn's reply so
         # far. See _commit_pending_reply.
         self._pending_commits: Dict[str, object] = {}
+        # Per session: the newest memory roll still running, if any. Here
+        # rather than in session_data so that it can be found after a
+        # reconnect. See _schedule_memory_roll.
+        self._memory_rolls: Dict[str, asyncio.Task] = {}
         # Per session: the WebRTC stream its browser negotiated, if any
         # (MEDIA_TRANSPORT=webrtc). Absent means the session is on clips.
         self._streams: Dict[str, AvatarStream] = {}
@@ -516,6 +492,11 @@ class ConnectionManager:
             # The peer connection was negotiated over the old socket and
             # belongs to that browser tab; the new one makes its own offer.
             self._retire_stream(session_id)
+            # Its own teardown will be a no-op (see disconnect), so its files
+            # go now.
+            self._spawn_bg(
+                self._remove_dir(_session_dir_path(session_id, self.session_data.get(session_id)))
+            )
             # Closed in the background, with a deadline, AFTER the new socket
             # is registered below. Awaiting the close here made the new
             # connection wait on the old peer's close handshake — and the
@@ -538,6 +519,8 @@ class ConnectionManager:
             # window. None until the conversation is long enough to lose any.
             "memory_summary": None,
             "user_id": user_id,
+            # Names this connection's temp dir; see _session_dir_path.
+            "connection_id": uuid.uuid4().hex[:12],
             "connected_at": datetime.now(timezone.utc),
             "last_activity": datetime.now(timezone.utc),
         }
@@ -616,11 +599,58 @@ class ConnectionManager:
             logger.warning(f"Could not persist memory summary [{session_id}]: {e}")
         logger.info(f"Memory summary updated [{session_id}] ({len(summary)} chars)")
 
-    async def _persist_memory_summary(self, session_id: str, summary: str) -> None:
+    async def message_changed(
+        self, session_id: str, message_id: str, content: Optional[str]
+    ) -> None:
         """
-        Store the summary on the session's Conversation row so it survives a
-        reconnect — otherwise a browser refresh would silently drop everything
-        the summary was carrying.
+        A stored message was edited (`content` is its new text) or deleted
+        (None): make the open conversation, and what is remembered of it,
+        agree. Otherwise the original went on being sent to the model.
+
+        The live history is changed in place, not reloaded: a running turn
+        holds the same list, and a reload would race the background saves.
+
+        A message that is not in it may be in the running summary, which
+        cannot be edited, so the summary is dropped. That costs the avatar
+        what else it remembered from that far back; keeping a text the user
+        was told is gone would be worse.
+
+        Reaches the connections of this process only. A session open in
+        another worker keeps its copy until it reconnects.
+        """
+        data = self.session_data.get(session_id)
+        history: List[dict] = data.get("messages", []) if data else []
+        entry = next((m for m in history if m.get("id") == message_id), None)
+        if entry is not None:
+            if content is None:
+                # By identity: two entries can be equal.
+                history[:] = [m for m in history if m is not entry]
+            else:
+                entry["content"] = content
+
+        if entry is None or entry.get("maybe_summarised"):
+            if data is not None:
+                data["memory_summary"] = None
+            roll = self._memory_rolls.pop(session_id, None)
+            if roll is not None and not roll.done():
+                # It may be summarising this very message, and would store
+                # the result after we had cleared it. Cancels the ones it
+                # waits for, too.
+                roll.cancel()
+                await asyncio.wait({roll})
+
+        # Written even when the live summary stands: the stored one is also
+        # what the conversation's "summarise" button writes, over everything
+        # said so far, and it is what a reconnect would load.
+        await self._persist_memory_summary(
+            session_id, data.get("memory_summary") if data is not None else None
+        )
+
+    async def _persist_memory_summary(self, session_id: str, summary: Optional[str]) -> None:
+        """
+        Store the summary (None to clear it) on the session's Conversation row
+        so it survives a reconnect — otherwise a browser refresh would silently
+        drop everything the summary was carrying.
         """
         try:
             from sqlalchemy import select
@@ -676,7 +706,7 @@ class ConnectionManager:
                 # — message IDs are monotonic UUIDs assigned in insertion order
                 # per session, so they make a reliable secondary key.
                 hist_result = await db.execute(
-                    select(Message.role, Message.content)
+                    select(Message.id, Message.role, Message.content)
                     .where(Message.session_id == session_id)
                     .where(Message.role.in_(("user", "assistant")))
                     .order_by(Message.created_at.desc(), Message.id.desc())
@@ -686,7 +716,8 @@ class ConnectionManager:
                 hist_rows = list(hist_result.all())[::-1]
                 if hist_rows:
                     self.session_data[session_id]["messages"] = [
-                        {"role": row.role, "content": row.content} for row in hist_rows
+                        {"id": row.id, "role": row.role, "content": row.content}
+                        for row in hist_rows
                     ]
                     logger.info(f"Rehydrated {len(hist_rows)} message(s) for session {session_id}")
 
@@ -706,6 +737,11 @@ class ConnectionManager:
                     conversation = conv_result.scalar_one_or_none()
                     if conversation is not None and conversation.summary:
                         self.session_data[session_id]["memory_summary"] = conversation.summary
+                        # The rows above reach further back than the window
+                        # did when it was last trimmed, so some of them are
+                        # in the summary too. See message_changed.
+                        for entry in self.session_data[session_id]["messages"]:
+                            entry["maybe_summarised"] = True
                         logger.info(f"Restored memory summary for session {session_id}")
 
                 avatar = session.avatar
@@ -795,7 +831,7 @@ class ConnectionManager:
             task.cancel()
 
         ws = self.active_connections.pop(session_id, None)
-        self.session_data.pop(session_id, None)
+        session_dir = _session_dir_path(session_id, self.session_data.pop(session_id, None))
         self._send_locks.pop(session_id, None)
         self._webrtc_live.discard(session_id)
         self._url_turns.discard(session_id)
@@ -818,17 +854,20 @@ class ConnectionManager:
                     await close(code=1000)
                 except Exception:
                     pass  # already closed by the peer
-        # Best-effort wipe of the per-session temp dir. We use shutil.rmtree
-        # via to_thread because rmtree on a large dir can briefly block.
-        session_dir = TMPDIR / f"avatar-session-{session_id}"
-        if session_dir.exists():
-            try:
-                import shutil
-
-                await asyncio.to_thread(shutil.rmtree, str(session_dir), True)
-            except Exception as e:
-                logger.warning(f"Could not clean session tmp dir for {session_id}: {e}")
+        await self._remove_dir(session_dir)
         logger.info(f"WebSocket disconnected: {session_id}")
+
+    @staticmethod
+    async def _remove_dir(path: Path) -> None:
+        """
+        Best-effort wipe of a connection's temp dir. We use shutil.rmtree via
+        to_thread because rmtree on a large dir can briefly block.
+        """
+        if path.exists():
+            try:
+                await asyncio.to_thread(shutil.rmtree, str(path), True)
+            except Exception as e:
+                logger.warning(f"Could not clean session tmp dir {path.name}: {e}")
 
     @staticmethod
     async def _close_quietly(ws: WebSocket, code: int) -> None:
@@ -2070,6 +2109,7 @@ class ConnectionManager:
         role: str,
         content: str,
         latency: Optional[float] = None,
+        message_id: Optional[str] = None,
     ) -> None:
         """Best-effort persist a message; failure must not break the chat pipeline."""
         try:
@@ -2079,6 +2119,7 @@ class ConnectionManager:
             async with AsyncSessionLocal() as db:
                 db.add(
                     Message(
+                        id=message_id or str(uuid.uuid4()),
                         session_id=session_id,
                         role=role,
                         content=content,
@@ -2195,7 +2236,9 @@ class ConnectionManager:
         self._spawn_turn(session_id, self._handle_audio_inner(session_id, audio_data))
 
     async def _handle_audio_inner(self, session_id: str, audio_data: str) -> None:
-        tmp_audio = _private_session_dir(session_id) / "input.webm"
+        tmp_audio = (
+            _private_session_dir(session_id, self.session_data.get(session_id)) / "input.webm"
+        )
         try:
             await self.send_message(
                 session_id,
@@ -2306,9 +2349,14 @@ class ConnectionManager:
             if not reply or progress["committed"]:
                 return
             progress["committed"] = True
-            messages.append({"role": "assistant", "content": reply})
+            message_id = str(uuid.uuid4())
+            messages.append({"id": message_id, "role": "assistant", "content": reply})
             latency = (datetime.now(timezone.utc) - started_at).total_seconds()
-            self._spawn_bg(self._persist_message(session_id, "assistant", reply, latency=latency))
+            self._spawn_bg(
+                self._persist_message(
+                    session_id, "assistant", reply, latency=latency, message_id=message_id
+                )
+            )
 
         def commit_so_far() -> None:
             commit_reply(progress.get("text") or "")
@@ -2323,7 +2371,10 @@ class ConnectionManager:
             # only on success, so a failed turn's trim was undone and the same
             # messages were summarised again on the next one.)
             messages = data.setdefault("messages", [])
-            messages.append({"role": "user", "content": text})
+            # The database row's id, so that an edit or a deletion made there
+            # can find the entry here (message_changed).
+            message_id = str(uuid.uuid4())
+            messages.append({"id": message_id, "role": "user", "content": text})
 
             # Cap the conversation window. The system prompt is passed
             # separately to the LLM so we don't need to keep it in `messages`.
@@ -2342,7 +2393,7 @@ class ConnectionManager:
 
             # Persist the user turn before kicking off generation so it's
             # durable even if the model fails partway through.
-            await self._persist_message(session_id, "user", text)
+            await self._persist_message(session_id, "user", text, message_id=message_id)
             # Auto-title the conversation from the first user turn (idempotent)
             await self._ensure_conversation_title(session_id, text)
 
@@ -2350,8 +2401,18 @@ class ConnectionManager:
                 session_id, {"type": "status", "message": "Thinking…", "stage": "llm"}
             )
 
-            # Bounded queue prevents the LLM producer from racing too far ahead
-            sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
+            # Unbounded. A bound here made the producer wait for the animation,
+            # and with it everything else the producer does: the text on
+            # screen stalled mid-reply, the final `message` and the save came
+            # late, and the provider's stream was held open throughout. These
+            # are short strings, and LLM_MAX_TOKENS bounds their total; how
+            # far SYNTHESIS runs ahead is bounded by _animate_from_queue.
+            #
+            # The price: an interruption during a long reply usually finds all
+            # of it generated (and billed) and committed, so the history holds
+            # sentences the user never heard — as it always has for replies of
+            # a few sentences.
+            sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
 
             # Parent span for the whole turn — child spans (llm.stream,
             # tts.synthesize, avatar.animate, storage.upload) nest under it
@@ -2403,17 +2464,21 @@ class ConnectionManager:
         so two running at once would both start from the same one and the
         slower would overwrite the faster.
         """
-        data = self.session_data.get(session_id)
-        if data is None:
-            return
-        previous: Optional[asyncio.Task] = data.get("_memory_task")
+        previous = self._memory_rolls.get(session_id)
 
         async def _chain() -> None:
             if previous is not None and not previous.done():
                 await asyncio.gather(previous, return_exceptions=True)
             await self._roll_memory(session_id, dropped)
 
-        data["_memory_task"] = self._spawn_bg(_chain())
+        task = self._spawn_bg(_chain())
+        self._memory_rolls[session_id] = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._memory_rolls.get(session_id) is t:
+                self._memory_rolls.pop(session_id, None)
+
+        task.add_done_callback(_done)
 
     # ── streaming pipeline ────────────────────────────────────────────────────
 
@@ -2433,15 +2498,20 @@ class ConnectionManager:
         Latency strategy: the FIRST chunk is split on clause boundaries with
         a low length bar so TTS+animation can start within the opening few
         words; every chunk after that uses sentence boundaries for smoother
-        prosody and fewer synthesis calls. Returns the complete response text.
+        prosody and fewer synthesis calls (see SpeechChunker). Returns the
+        complete response text.
 
         `progress["text"]` tracks the reply so far, for the caller to keep if
         this turn is cancelled. `on_complete(text)` is called as soon as the
         model has finished, before the remaining sentences are spoken.
         """
-        buf = ""
         full_text = ""
-        first_chunk_sent = False
+        chunker = SpeechChunker()
+
+        async def enqueue(pieces: List[str]) -> None:
+            for piece in pieces:
+                if piece.strip():
+                    await queue.put(piece.strip())
 
         try:
             with span("llm.stream", **{"history_len": len(messages)}):
@@ -2450,40 +2520,32 @@ class ConnectionManager:
                         break  # client disconnected
 
                     full_text += token
-                    buf += token
                     if progress is not None:
                         progress["text"] = full_text
 
                     # Send live token to frontend
                     await self.send_message(session_id, {"type": "token", "token": token})
 
-                    sep = _SENTENCE_RE if first_chunk_sent else _CLAUSE_RE
-                    min_len = _MIN_SENTENCE_LEN if first_chunk_sent else _MIN_FIRST_CHUNK_LEN
-                    chunks, buf = _drain_chunks(buf, sep, min_len, _MAX_CHUNK_CHARS)
-                    for chunk in chunks:
-                        await queue.put(chunk)
-                        first_chunk_sent = True
+                    await enqueue(chunker.feed(token))
 
             if on_complete is not None:
                 on_complete(full_text)
 
             # Flush any remaining tail — it's the end of the reply, so speak it
             # even if it's short.
-            remainder = buf.strip()
-            if remainder:
-                await queue.put(remainder)
+            await enqueue(chunker.flush())
 
         except asyncio.CancelledError:
             # The consumer is being cancelled with us, so nothing will ever
-            # read this queue again. Do NOT wait on it: a `finally` that awaited
-            # put(None) here blocked forever whenever the queue was full (any
-            # reply long enough to get ahead of the animation), leaving the
-            # turn task and the provider's HTTP stream open for good.
+            # read this queue again. Do NOT wait on it: when the queue had a
+            # bound, a `finally` that awaited put(None) here blocked forever
+            # whenever it was full, leaving the turn task and the provider's
+            # HTTP stream open for good.
             raise
         except Exception as e:
             logger.error(f"LLM producer error [{session_id}]: {e}")
-            # The consumer is still running (gather does not cancel siblings),
-            # so it will make room; tell it there is nothing more to wait for.
+            # The consumer is still running (gather does not cancel siblings);
+            # tell it there is nothing more to wait for.
             await queue.put(None)
             raise
 
@@ -2542,7 +2604,7 @@ class ConnectionManager:
                 )
             return
 
-        session_dir = _private_session_dir(session_id)
+        session_dir = _private_session_dir(session_id, data)
         # (sentence, audio path, synthesis result), or None for end-of-stream.
         audio_queue: asyncio.Queue = asyncio.Queue(maxsize=2)
         # Every temp file this turn creates, so cancellation at any point
@@ -2564,10 +2626,14 @@ class ConnectionManager:
                         break
                     if session_id not in self.active_connections:
                         continue  # client gone: keep draining, do no work
-                    if not sayable(sentence):
+                    # Only the voice gets the cleaned text. The clip carries
+                    # the sentence as written, like the transcript.
+                    said = speakable(sentence)
+                    if not sayable(said):
                         # An emoji, a dash, "..." — usually the tail the
-                        # splitter cut off a finished sentence. There is
-                        # nothing to say, whichever engine is asked (each
+                        # splitter cut off a finished sentence — or a block
+                        # of code. There is nothing to say, whichever engine
+                        # is asked (each
                         # makes a noise or a failure of it), so it is not
                         # asked: no file, no chunk, no gap in the numbering
                         # (chunks are numbered as they are sent), and not a
@@ -2581,13 +2647,13 @@ class ConnectionManager:
                         with span(
                             "tts.synthesize",
                             **{
-                                "chars": len(sentence),
+                                "chars": len(said),
                                 "lang": language,
                                 "cloned": bool(speaker_wav),
                             },
                         ):
                             synth = await tts_service.synthesize(
-                                text=sentence,
+                                text=said,
                                 output_path=str(tmp_audio),
                                 speaker_wav=speaker_wav,
                                 language=language,
@@ -2898,6 +2964,53 @@ class ConnectionManager:
             self.session_data[session_id]["language"] = lang
             logger.info(f"Language set [{session_id}]: {lang}")
 
+    # ── account changes ───────────────────────────────────────────────────────
+
+    async def close_user(self, user_id: str, code: int) -> int:
+        """Close every connection `user_id` has open. Returns how many."""
+        doomed = [
+            (sid, self.active_connections[sid])
+            for sid, data in self.session_data.items()
+            if data.get("user_id") == user_id and sid in self.active_connections
+        ]
+
+        async def _close(session_id: str, ws: WebSocket) -> None:
+            # Before disconnect(), whose own close would send a plain 1000.
+            await self._close_quietly(ws, code)
+            await self.disconnect(session_id, ws)
+
+        await asyncio.gather(*(_close(sid, ws) for sid, ws in doomed), return_exceptions=True)
+        return len(doomed)
+
+    async def drop_deactivated(self) -> int:
+        """
+        Close the connections of accounts deactivated since they connected.
+
+        Deactivating is how an operator stops an abusive account, and the
+        handshake only stops it reconnecting: a socket already open went on
+        using the LLM and the GPU. One query covers everyone connected.
+        """
+        user_ids = {d["user_id"] for d in self.session_data.values() if d.get("user_id")}
+        if not user_ids:
+            return 0
+
+        from sqlalchemy import select
+
+        from app.database import AsyncSessionLocal
+        from app.models import User
+
+        async with AsyncSessionLocal() as db:
+            inactive = (
+                await db.scalars(
+                    select(User.id).where(User.id.in_(user_ids), User.is_active.is_not(True))
+                )
+            ).all()
+        closed = 0
+        for user_id in inactive:
+            closed += await self.close_user(user_id, WS_CLOSE_DEACTIVATED)
+            logger.warning(f"Closed the connections of deactivated user {user_id}")
+        return closed
+
     # ── stale session cleanup ─────────────────────────────────────────────────
 
     async def cleanup_stale(self) -> int:
@@ -2967,6 +3080,10 @@ class ConnectionManager:
                         except (asyncio.TimeoutError, Exception):
                             logger.info(f"WS keepalive failed for {session_id} — disconnecting")
                             await self.disconnect(session_id, ws)
+                    # Bounded: a slow database must not hold up the pings.
+                    await asyncio.wait_for(
+                        self.drop_deactivated(), timeout=settings.WS_PING_TIMEOUT
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:

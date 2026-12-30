@@ -166,12 +166,15 @@ export function AvatarStage({
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1.5 text-xs">
             <span className={`status-dot ${STATUS_DOT[connectionStatus]}`} />
-            <span className="capitalize text-gray-500">
+            {/* Only the bare status word: these are sentences otherwise. */}
+            <span className={`text-gray-500 ${stalled && stalled !== 'lost' && stalled !== 'auth' ? '' : 'capitalize'}`}>
               {stalled === 'replaced'
                 ? 'Opened in another tab'
                 : stalled === 'gone'
                   ? 'This conversation is no longer available'
-                  : connectionStatus}
+                  : stalled === 'deactivated'
+                    ? 'This account has been deactivated'
+                    : connectionStatus}
             </span>
             {/* Diagnostic: which transport is carrying the avatar. Nothing is
                 shown for clips, the default. */}
@@ -193,7 +196,7 @@ export function AvatarStage({
               Start a new conversation
             </button>
           )}
-          {stalled && stalled !== 'auth' && stalled !== 'gone' && (
+          {(stalled === 'replaced' || stalled === 'lost') && (
             <button
               onClick={onReconnect}
               className="flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2 py-1 text-xs font-medium text-gray-700 shadow-xs transition-colors hover:bg-gray-50"
@@ -206,7 +209,7 @@ export function AvatarStage({
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="flex h-10 items-center gap-1.5 rounded-md border border-gray-300 bg-white px-2.5 text-xs text-gray-600 shadow-xs">
+          <label className="focus-ring-within flex h-10 items-center gap-1.5 rounded-md border border-gray-300 bg-white px-2.5 text-xs text-gray-600 shadow-xs">
             <Globe size={13} aria-hidden="true" />
             <span className="sr-only">Spoken language</span>
             <select
