@@ -26,6 +26,7 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
       infrastructure: ${{ steps.filter.outputs.infrastructure }}
+      deployment: ${{ steps.filter.outputs.deployment }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -40,6 +41,17 @@ jobs:
               - '.github/workflows/ci.yml'
             infrastructure:
               - 'infrastructure/**'
+              - '.github/workflows/ci.yml'
+            # Separate from `backend` so that editing a script does not set
+            # off the ~15 minute image build; the backend test job, which
+            # covers these files, runs for either.
+            deployment:
+              - 'docker-compose*.yml'
+              - 'nginx/**'
+              - 'scripts/**'
+              - 'start.sh'
+              - '.env.example'
+              - '.env.prod.example'
               - '.github/workflows/ci.yml'
 
   # ── Backend lint ────────────────────────────────────────────────────────
@@ -75,7 +87,9 @@ jobs:
   backend-test:
     name: Backend Tests
     needs: changes
-    if: needs.changes.outputs.backend == 'true'
+    # Also covers scripts/, start.sh, nginx.conf and the example env files
+    # (test_deployment.py, test_seed_demo.py).
+    if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.deployment == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -140,6 +154,32 @@ jobs:
         with:
           name: backend-coverage
           path: backend/coverage.xml
+
+  # ── Deployment config ───────────────────────────────────────────────────
+  # Compose resolves the merged files for each documented command, with only
+  # the env file that command's instructions create. The production command
+  # used to need a .env that no production host has, and nothing noticed.
+  deployment-config:
+    name: Deployment Config
+    needs: changes
+    if: needs.changes.outputs.deployment == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Development
+        run: |
+          cp .env.example .env
+          docker compose config -q
+
+      - name: Development with a GPU
+        run: docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.gpu.yml config -q
+
+      - name: Production
+        run: |
+          rm .env
+          cp .env.prod.example .env.prod
+          docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml config -q
 
   # ── Frontend lint ───────────────────────────────────────────────────────
   frontend-lint:

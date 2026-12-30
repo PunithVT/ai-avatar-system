@@ -2,78 +2,66 @@
 
 ## 📋 Prerequisites
 
-### Required Software
-- **Docker** (20.10+) and **Docker Compose** (2.0+)
-- **Python** 3.11+
-- **Node.js** 18+
-- **AWS CLI** configured with credentials
+### To run it on your computer
+- **Docker** with **Docker Compose** v2 (`docker compose version` should print a version)
 - **Git**
-- **GPU** (Optional but recommended for avatar animation)
-  - NVIDIA GPU with CUDA 11.8+
-  - NVIDIA Container Toolkit installed
+- **One LLM**: an **Anthropic API key**, or an **OpenAI API key**, or
+  [Ollama](https://ollama.com) for a free local model
+- An NVIDIA GPU is optional. Without one everything still works, but lip-sync is slow.
 
-### AWS Services Needed
-- S3 (Storage)
-- RDS PostgreSQL (Database)
-- ElastiCache Redis (Caching)
-- ECS/Fargate (Container orchestration)
-- CloudFront (CDN)
-- Route53 (DNS - optional)
+Only for the manual installation (without Docker): **Python** 3.11+,
+**Node.js** 20.9+, **FFmpeg**, PostgreSQL and Redis.
 
-### API Keys Required
-- **Anthropic API Key** (for Claude)
-- **OpenAI API Key** (for Whisper/GPT-4 - optional)
-- **AWS Credentials** (Access Key ID and Secret Access Key)
+### Only for deploying to AWS
+- An AWS account and the **AWS CLI**, configured with credentials
+- **Terraform**, for the ECS path below
 
 ---
 
 ## 🚀 Quick Start (Local Development)
 
-### Step 1: Clone and Setup
+### Step 1: Get the code
 
 ```bash
-cd C:\Users\punit\Downloads\Avatar
-
-# Copy environment file
-copy .env.example .env
+git clone https://github.com/PunithVT/ai-avatar-system.git
+cd ai-avatar-system
 ```
 
-### Step 2: Configure Environment Variables
+### Step 2: Create your settings file
 
-Edit `.env` file with your credentials:
+```bash
+cp .env.example .env
+bash scripts/generate_secrets.sh
+```
+
+The second command writes a random `SECRET_KEY` and `JWT_SECRET_KEY` into
+`.env`. Both are required: the backend refuses to start with the placeholders
+from `.env.example`. (On Windows, run these commands in Git Bash or WSL.)
+
+Then open `.env` in an editor and set your API key. Nothing else has to change:
 
 ```env
-# AWS Configuration
-AWS_ACCESS_KEY_ID=AKIAXXXXXXXXXXXXX
-AWS_SECRET_ACCESS_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-AWS_REGION=us-east-1
-S3_BUCKET_NAME=your-avatar-bucket-name
-
-# API Keys
-ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxxxxxxxxxx
-OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxx
-
-# Database (auto-configured for Docker)
-DATABASE_PASSWORD=SuperSecurePassword123!
-
-# Application
-SECRET_KEY=your-super-secret-key-change-this
-ENVIRONMENT=development
-DEBUG=true
+ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-### Step 3: Start Services
+To use OpenAI or Ollama instead, see [LLM Configuration](#llm-configuration).
+AWS credentials are not needed: files are stored on your own disk by default.
+
+### Step 3: Start the services
 
 ```bash
-# Start all services
-docker-compose up -d
+# Start everything (the first time, this builds the images and takes a while)
+docker compose up -d
 
-# View logs
-docker-compose logs -f
+# Check that the services are running
+docker compose ps
 
-# Check service status
-docker-compose ps
+# Read the logs (Ctrl+C to stop reading)
+docker compose logs -f
 ```
+
+Or run `./start.sh`, which does steps 2 and 3, waits until the app answers, and
+shows the backend's log if it does not start.
 
 ### Step 4: Access Application
 
@@ -81,6 +69,13 @@ docker-compose ps
 - **Backend API**: http://localhost:8000
 - **API Documentation**: http://localhost:8000/docs
 - **Celery Flower**: http://localhost:5555
+
+To start with three ready-made avatars, run the demo script. It prints an email
+and a password; sign in with those to see the avatars.
+
+```bash
+docker compose exec -T backend python - < scripts/seed_demo.py
+```
 
 ---
 
@@ -90,18 +85,25 @@ docker-compose ps
 
 ```bash
 # Build and start
-docker-compose up --build -d
+docker compose up --build -d
 
 # Stop
-docker-compose down
+docker compose down
 
-# Stop and remove volumes
-docker-compose down -v
+# Stop and DELETE the database and other stored data
+docker compose down -v
 ```
 
 ### Method 2: Manual Installation
 
 #### Backend Setup
+
+Do Step 1 and Step 2 of the Quick Start first (the code and `.env`). PostgreSQL and
+Redis have to be running; to run only those two in Docker:
+
+```bash
+docker compose up -d postgres redis
+```
 
 ```bash
 cd backend
@@ -122,7 +124,7 @@ pip install -r requirements.txt
 alembic upgrade head
 
 # Start server
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+uvicorn main:app --reload --port 8000
 ```
 
 #### Frontend Setup
@@ -153,7 +155,9 @@ cat > terraform.tfvars <<EOF
 aws_region      = "us-east-1"
 environment     = "production"
 s3_bucket_name  = "my-avatar-system-storage"
-db_password     = "SuperSecurePassword123!"
+db_password     = "choose-a-strong-password"
+jwt_secret_key  = "$(openssl rand -hex 32)"
+secret_key      = "$(openssl rand -hex 32)"
 EOF
 
 # Plan deployment
@@ -211,18 +215,22 @@ When it finishes it prints the application URL (the ALB DNS name).
 
 ## 🔧 Configuration
 
+After changing `.env`, run `docker compose up -d` to apply it. (`docker compose
+restart` keeps the old settings.)
+
 ### Avatar Engine Options
 
-**MuseTalk** (Best quality, slower):
+**MuseTalk** (default, lip-sync; download its models once with
+`bash scripts/setup_musetalk.sh`):
 ```env
-AVATAR_ENGINE=sadtalker
+AVATAR_ENGINE=musetalk
 AVATAR_RESOLUTION=512
 ```
 
-**MuseTalk** (Faster, good quality):
+**LiveAvatar** (higher fidelity, minutes per reply, needs 48 GB of GPU memory;
+see the README):
 ```env
-AVATAR_ENGINE=liveportrait
-AVATAR_RESOLUTION=512
+AVATAR_ENGINE=liveavatar
 ```
 
 **Simple** (Fastest, static + audio):
@@ -239,18 +247,20 @@ LLM_MODEL=claude-sonnet-5-5
 ANTHROPIC_API_KEY=your_key_here
 ```
 
-**Use GPT-4**:
+**Use OpenAI**:
 ```env
 LLM_PROVIDER=openai
-LLM_MODEL=gpt-4-turbo-preview
+LLM_MODEL=gpt-4o
 OPENAI_API_KEY=your_key_here
 ```
 
-**Use Local Llama 3**:
+**Use a local model** (install [Ollama](https://ollama.com), then `ollama pull llama3.1`):
 ```env
 LLM_PROVIDER=ollama
-LLM_MODEL=llama3
-# Requires Ollama installed locally
+LLM_MODEL=llama3.1
+# Only when the backend runs in Docker Desktop: Ollama is on your computer,
+# not inside the container.
+OPENAI_BASE_URL=http://host.docker.internal:11434/v1
 ```
 
 ### STT/TTS Configuration
@@ -258,13 +268,21 @@ LLM_MODEL=llama3
 **Whisper (STT)**:
 ```env
 STT_PROVIDER=whisper
-WHISPER_MODEL=base  # tiny, base, small, medium, large
+WHISPER_MODEL=base  # tiny, base, small, medium, large-v3, large-v3-turbo
 ```
 
-**Coqui TTS**:
+**Edge TTS** (free online voices; what the default install speaks with):
 ```env
-TTS_PROVIDER=coqui
+TTS_PROVIDER=edge
 ```
+
+**Supertonic** (local voices, no network needed after the first download):
+```env
+TTS_PROVIDER=supertonic
+```
+
+**Chatterbox** (cloned voices) cannot be used in the same install as MuseTalk
+lip-sync. See "Voice Cloning" in the README before choosing it.
 
 ---
 
@@ -274,46 +292,45 @@ TTS_PROVIDER=coqui
 
 ```bash
 # All services
-docker-compose logs -f
+docker compose logs -f
 
 # Specific service
-docker-compose logs -f backend
+docker compose logs -f backend
 
 # Last 100 lines
-docker-compose logs --tail=100 backend
+docker compose logs --tail=100 backend
 ```
 
 ### Database Management
 
 ```bash
 # Access PostgreSQL
-docker-compose exec postgres psql -U avatar_user -d avatar_db
+docker compose exec postgres psql -U avatar_user -d avatar_db
 
 # Backup database
-docker-compose exec postgres pg_dump -U avatar_user avatar_db > backup.sql
+docker compose exec -T postgres pg_dump -U avatar_user avatar_db > backup.sql
 
 # Restore database
-docker-compose exec -T postgres psql -U avatar_user avatar_db < backup.sql
+docker compose exec -T postgres psql -U avatar_user avatar_db < backup.sql
 ```
 
 ### Redis Management
 
 ```bash
 # Access Redis CLI
-docker-compose exec redis redis-cli
+docker compose exec redis redis-cli
 
 # Clear cache
-docker-compose exec redis redis-cli FLUSHALL
+docker compose exec redis redis-cli FLUSHALL
 ```
 
 ### Celery Tasks
 
-```bash
-# View Celery Flower dashboard
-Open http://localhost:5555
+The Celery Flower dashboard is at http://localhost:5555 (development only).
 
+```bash
 # Restart worker
-docker-compose restart celery-worker
+docker compose restart celery-worker
 ```
 
 ---
@@ -342,16 +359,6 @@ cd frontend
 
 # Run tests
 npm test
-
-# Run with coverage
-npm test -- --coverage
-```
-
-### Integration Tests
-
-```bash
-# Run integration tests
-docker-compose -f docker-compose.test.yml up --abort-on-container-exit
 ```
 
 ---
@@ -387,14 +394,30 @@ docker-compose -f docker-compose.test.yml up --abort-on-container-exit
 **Problem**: Database connection error
 ```bash
 # Solution: Check PostgreSQL is running
-docker-compose ps postgres
-docker-compose logs postgres
+docker compose ps postgres
+docker compose logs postgres
+```
+
+**Problem**: The backend keeps restarting, and its log says `SECRET_KEY` or
+`JWT_SECRET_KEY` "is still a placeholder" or "must be at least 32 characters"
+```bash
+# Solution: Generate the keys, then start again
+bash scripts/generate_secrets.sh
+docker compose up -d
+```
+
+**Problem**: `could not select device driver "nvidia"`
+```bash
+# Solution: This computer has no usable NVIDIA GPU. Start without the GPU file:
+docker compose -f docker-compose.yml -f docker-compose.override.yml up -d
+# and remove any COMPOSE_FILE line from .env
 ```
 
 **Problem**: GPU not detected
 ```bash
-# Solution: Install NVIDIA Container Toolkit
-# https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html
+# Solution: Install the NVIDIA Container Toolkit
+# https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+# then start with the GPU file (see "Enable GPU acceleration" below)
 ```
 
 **Problem**: Out of memory
@@ -424,17 +447,23 @@ aws sts get-caller-identity
 
 ### Backend Optimization
 
-1. **Enable GPU acceleration**
-   ```yaml
-   # In docker-compose.yml
-   deploy:
-     resources:
-       reservations:
-         devices:
-           - driver: nvidia
-             count: 1
-             capabilities: [gpu]
+1. **Enable GPU acceleration** (development)
+
+   The default setup runs on the CPU. With an NVIDIA driver and the NVIDIA
+   Container Toolkit installed, add the GPU file:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.gpu.yml up -d
    ```
+
+   To make this the default for `docker compose` and `./start.sh`, add this line
+   to `.env` (on Windows, separate the names with `;`):
+
+   ```env
+   COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.gpu.yml
+   ```
+
+   The production file already uses the GPU; nothing needs adding there.
 
 2. **Keep one server worker per GPU**
 
@@ -503,13 +532,13 @@ const ws = new WebSocket('ws://localhost:8000/ws/session/{session_id}')
 // Send text message
 ws.send(JSON.stringify({
   type: 'text',
-  data: { text: 'Hello!' }
+  text: 'Hello!'
 }))
 
 // Send audio
 ws.send(JSON.stringify({
   type: 'audio',
-  data: { audio: base64AudioData }
+  audio: base64AudioData
 }))
 ```
 
@@ -519,9 +548,8 @@ ws.send(JSON.stringify({
 
 ### Get Help
 
-1. Check documentation: https://github.com/yourusername/avatar-system
-2. Open an issue: https://github.com/yourusername/avatar-system/issues
-3. Email support: support@yourdomain.com
+1. Read the [README](README.md)
+2. Open an issue: https://github.com/PunithVT/ai-avatar-system/issues
 
 ### Contributing
 

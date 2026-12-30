@@ -3,6 +3,8 @@ Regression tests for the upload / health / middleware / config hardening pass.
 """
 
 import io
+import secrets
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
@@ -155,8 +157,8 @@ async def test_security_headers_present_on_success(client: AsyncClient):
 # ── production configuration is validated at startup ─────────────────────
 _PROD_BASE = dict(
     ENVIRONMENT="production",
-    SECRET_KEY="s" * 40,
-    JWT_SECRET_KEY="j" * 40,
+    SECRET_KEY="0123456789abcdef" * 4,
+    JWT_SECRET_KEY="fedcba9876543210" * 4,
 )
 
 
@@ -208,9 +210,57 @@ def test_development_config_is_not_constrained():
         DEBUG=True,
         AUTH_COOKIE_SECURE=False,
         CORS_ORIGINS=["http://localhost:3000"],
-        SECRET_KEY="s" * 40,
-        JWT_SECRET_KEY="j" * 40,
+        SECRET_KEY="0123456789abcdef" * 4,
+        JWT_SECRET_KEY="fedcba9876543210" * 4,
     )
+
+
+# ── signing keys: placeholders are refused, real ones are not ────────────
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REAL_KEYS = dict(SECRET_KEY="0123456789abcdef" * 4, JWT_SECRET_KEY="fedcba9876543210" * 4)
+
+
+@pytest.mark.parametrize("example", [".env.example", ".env.prod.example"])
+def test_example_env_files_do_not_boot_until_the_keys_are_set(example, monkeypatch):
+    """Copying an example and filling in only the API key must not start the app
+    on a signing key that is printed in the public repository."""
+    for key in Settings.model_fields:
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(Exception, match="SECRET_KEY"):
+        Settings(_env_file=_REPO_ROOT / example)
+    # ...and nothing but the keys is in the way.
+    Settings(_env_file=_REPO_ROOT / example, **_REAL_KEYS)
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        # Each of these is 32+ characters, so the length check never saw them.
+        "generate-with-openssl-rand-hex-32",  # .env.prod.example, until now
+        "REPLACE_WITH_64_CHAR_HEX_SECRET_AND_THEN_SOME",
+        "your-super-secret-key-change-this",  # SETUP_GUIDE.md, until now
+        '$(python -c "import secrets; print(secrets.token_hex(32))")',  # README, unevaluated
+        "change-this-secret-key-before-you-deploy",
+        "x" * 64,
+        "12" * 32,
+    ],
+)
+@pytest.mark.parametrize("field", ["SECRET_KEY", "JWT_SECRET_KEY"])
+def test_placeholder_signing_keys_are_refused(field, placeholder):
+    with pytest.raises(Exception, match=field):
+        Settings(_env_file=None, **{**_REAL_KEYS, field: placeholder})
+
+
+def test_generated_signing_keys_are_accepted():
+    """The repetitiveness check must not catch what `openssl rand` or
+    `token_urlsafe` produce, down to the shortest length allowed."""
+    for make in (
+        lambda: secrets.token_hex(16),
+        lambda: secrets.token_hex(32),
+        lambda: secrets.token_urlsafe(32),
+    ):
+        for _ in range(200):
+            Settings(_env_file=None, SECRET_KEY=make(), JWT_SECRET_KEY=make())
 
 
 # ── WebSocket connection cap ─────────────────────────────────────────────

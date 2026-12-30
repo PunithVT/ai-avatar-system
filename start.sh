@@ -147,6 +147,10 @@ else
   success ".env found"
 fi
 
+# The backend refuses to start on the placeholder signing keys that
+# .env.example ships with. Leaves real keys alone.
+bash scripts/generate_secrets.sh .env
+
 # Ensure local runtime directories exist
 mkdir -p backend/voice_profiles
 success "Runtime directories ready"
@@ -204,7 +208,22 @@ if [[ "$MODE" == "docker" ]]; then
   info "This may take a few minutes on first run (downloading images + building)..."
   echo ""
 
-  docker compose up -d --build
+  # Stop here, with the reason on screen, rather than announce a stack that
+  # does not work.
+  startup_failed() {
+    echo ""
+    error "$1"
+    docker compose ps -a >&2 || true
+    echo "" >&2
+    echo "Last lines of the $2 log:" >&2
+    docker compose logs --tail=40 "$2" >&2 || true
+    exit 1
+  }
+
+  # The backend first, on its own (Compose brings up Postgres and Redis for
+  # it). The other services wait for it to be healthy, so starting everything
+  # at once would leave this script stuck inside `up` when it cannot boot.
+  docker compose up -d --build backend || startup_failed "The backend could not be started." backend
 
   step "Waiting for services to be healthy"
   echo -n "  Postgres "
@@ -229,28 +248,32 @@ if [[ "$MODE" == "docker" ]]; then
 
   echo -n "  Backend  "
   BACKEND_READY=false
-  for i in $(seq 1 30); do
+  for i in $(seq 1 60); do
     if curl -sf http://localhost:8000/health &>/dev/null; then
       echo -e " ${GREEN}ready${RESET}"
       BACKEND_READY=true
       break
     fi
     echo -n "."; sleep 3
-    [[ $i -eq 30 ]] && echo -e " ${YELLOW}still starting${RESET}"
   done
+  if ! $BACKEND_READY; then
+    echo -e " ${RED}not responding${RESET}"
+    startup_failed "The backend did not become healthy." backend
+  fi
 
   # Show migration status (entrypoint already ran them; this confirms)
-  if $BACKEND_READY; then
-    echo -n "  Migrations "
-    if docker exec avatar-backend bash -c "cd /app && alembic current 2>&1" | grep -q "(head)"; then
-      echo -e " ${GREEN}up to date${RESET}"
-    else
-      echo -e " ${YELLOW}running...${RESET}"
-      docker exec avatar-backend bash -c "cd /app && alembic upgrade head" \
-        && success "Migrations applied" \
-        || warn "Migration check failed — see: docker logs avatar-backend"
-    fi
+  echo -n "  Migrations "
+  if docker exec avatar-backend bash -c "cd /app && alembic current 2>&1" | grep -q "(head)"; then
+    echo -e " ${GREEN}up to date${RESET}"
+  else
+    echo -e " ${YELLOW}running...${RESET}"
+    docker exec avatar-backend bash -c "cd /app && alembic upgrade head" \
+      && success "Migrations applied" \
+      || warn "Migration check failed — see: docker logs avatar-backend"
   fi
+
+  step "Building and starting the remaining services"
+  docker compose up -d --build || startup_failed "Not every service could be started." frontend
 
   echo -n "  Frontend "
   for i in $(seq 1 30); do
@@ -305,7 +328,7 @@ if [[ "$MODE" == "dev" ]]; then
 
   # Node
   if ! command -v node &>/dev/null; then
-    error "node not found. Install Node.js 18+."
+    error "node not found. Install Node.js 20.9+."
     exit 1
   fi
   success "Node $(node --version)"
@@ -344,23 +367,33 @@ if [[ "$MODE" == "dev" ]]; then
     if alembic upgrade head 2>&1; then
       success "Migrations applied successfully"
     else
-      warn "Migration failed — DB may not be ready yet (run ./start.sh --migrate to retry)"
+      # Every request would fail without the tables, so do not go on.
+      error "Database migration failed — see the output above."
+      error "Check that PostgreSQL is running and that DATABASE_URL in .env is right, then run ./start.sh --dev again."
+      exit 1
     fi
   fi
 
   mkdir -p voice_profiles
 
+  # From here on processes are running in the background: stop them however
+  # this script ends.
+  PIDS=()
+  stop_dev() { [[ ${#PIDS[@]} -eq 0 ]] || kill "${PIDS[@]}" 2>/dev/null || true; }
+  trap stop_dev EXIT
+  trap "echo ''; step 'Stopping dev services'; stop_dev; success 'Stopped.'; exit 0" INT TERM
+
   # Start backend
   info "Starting backend on :8000"
   uvicorn main:app --reload --port 8000 --host 0.0.0.0 &
-  BACKEND_PID=$!
+  PIDS+=($!)
   deactivate
 
   # Start celery worker in background
   source venv/bin/activate
   info "Starting Celery worker"
   celery -A app.celery_app worker --loglevel=warning --concurrency=2 &
-  CELERY_PID=$!
+  PIDS+=($!)
   deactivate
   cd ..
 
@@ -373,18 +406,25 @@ if [[ "$MODE" == "dev" ]]; then
   fi
   info "Starting frontend on :3000"
   npm run dev &
-  FRONTEND_PID=$!
+  PIDS+=($!)
   cd ..
 
   step "Waiting for services"
   echo -n "  Backend  "
-  for i in $(seq 1 20); do
+  BACKEND_READY=false
+  for i in $(seq 1 60); do
     if curl -sf http://localhost:8000/health &>/dev/null; then
-      echo -e " ${GREEN}ready${RESET}"; break
+      echo -e " ${GREEN}ready${RESET}"
+      BACKEND_READY=true
+      break
     fi
     echo -n "."; sleep 2
-    [[ $i -eq 20 ]] && echo -e " ${YELLOW}still starting...${RESET}"
   done
+  if ! $BACKEND_READY; then
+    echo -e " ${RED}not responding${RESET}"
+    error "The backend did not become healthy — its output is above."
+    exit 1
+  fi
 
   echo -n "  Frontend "
   for i in $(seq 1 20); do
@@ -412,7 +452,6 @@ if [[ "$MODE" == "dev" ]]; then
     open http://localhost:3000 &>/dev/null &
   fi
 
-  # Wait and clean up on Ctrl+C
-  trap "echo ''; step 'Stopping dev services'; kill $BACKEND_PID $FRONTEND_PID $CELERY_PID 2>/dev/null; success 'Stopped.'; exit 0" INT TERM
+  # Until Ctrl+C (see the trap above)
   wait
 fi
