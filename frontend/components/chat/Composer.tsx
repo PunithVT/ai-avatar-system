@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type RefObject } from 'react'
 import { Mic, MicOff, Radio, Send, Square } from 'lucide-react'
+import { isImeKey } from '@/lib/ime'
 
 // Static, varied bar heights; the CSS `waveform` animation supplies motion.
 const WAVE_HEIGHTS = [10, 18, 8, 22, 14, 20, 6, 16]
@@ -52,7 +53,18 @@ interface Props {
   /** A reply is being generated or spoken — the send button becomes Stop. */
   isBusy: boolean
   isProcessing: boolean
+  /** The user is being heard, by either microphone mode. */
   isRecording: boolean
+  /**
+   * A tap-to-record recording is running. Separate from `isRecording`: this
+   * one only ends when the user ends it, so its button must always work.
+   */
+  isPushToTalk: boolean
+  /**
+   * A resumed conversation is still being fetched. Nothing can be sent until
+   * its earlier messages are there to go in front.
+   */
+  isLoadingHistory?: boolean
   onToggleRecording(): void
   handsFree: boolean
   onToggleHandsFree(): void
@@ -70,8 +82,9 @@ const ROUND_IDLE = 'border border-gray-300 bg-white text-gray-600 shadow-xs hove
 
 export function Composer({
   value, onChange, onSend, onStop, isBusy, isProcessing, isRecording,
-  onToggleRecording, handsFree, onToggleHandsFree, handsFreeLive = false, levelRef,
+  isPushToTalk, isLoadingHistory = false, onToggleRecording, handsFree, onToggleHandsFree, handsFreeLive = false, levelRef,
 }: Props) {
+  const canSend = value.trim() !== '' && !isProcessing && !isRecording && !isLoadingHistory
   return (
     <div className="border-t border-gray-200 px-4 py-3">
       {isRecording && (
@@ -81,7 +94,7 @@ export function Composer({
             <span className="font-mono text-eyebrow uppercase text-error-600">Rec</span>
             <WaveformBars />
             <span className="ml-auto text-xs text-gray-500">
-              {handsFree ? 'Listening — pause when you’re done' : 'Tap stop when done'}
+              {isPushToTalk ? 'Tap stop when done' : 'Listening — pause when you’re done'}
             </span>
           </div>
         </div>
@@ -92,7 +105,7 @@ export function Composer({
             {handsFreeLive ? 'Hands-free (live)' : 'Hands-free'}
           </span>
           <span className="ml-auto text-xs text-gray-500">
-            {isBusy ? 'Speak to interrupt' : 'Just start talking'}
+            {isLoadingHistory ? 'Starts when the conversation has loaded' : isBusy ? 'Speak to interrupt' : 'Just start talking'}
           </span>
         </div>
       )}
@@ -100,14 +113,14 @@ export function Composer({
       <div className="flex items-end gap-2">
         <button
           onClick={onToggleRecording}
-          disabled={isProcessing || handsFree}
-          aria-label={isRecording ? 'Stop recording' : 'Start voice recording'}
-          aria-pressed={isRecording}
+          disabled={!isPushToTalk && (isProcessing || handsFree || isLoadingHistory)}
+          aria-label={isPushToTalk ? 'Stop recording' : 'Start voice recording'}
+          aria-pressed={isPushToTalk}
           title={handsFree ? 'Hands-free is listening — turns are detected automatically' : undefined}
           className={`${ROUND_BUTTON} disabled:cursor-not-allowed disabled:opacity-40
- ${isRecording ? 'bg-error-600 text-white hover:bg-error-700' : ROUND_IDLE}`}
+ ${isPushToTalk ? 'bg-error-600 text-white hover:bg-error-700' : ROUND_IDLE}`}
         >
-          {isRecording ? <MicOff size={18} /> : <Mic size={18} />}
+          {isPushToTalk ? <MicOff size={18} /> : <Mic size={18} />}
         </button>
 
         <button
@@ -142,15 +155,19 @@ export function Composer({
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeKey(e)) return
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
-                onSend()
+                if (canSend) onSend()
               }
             }}
             placeholder={isRecording ? 'Recording…' : 'Message your avatar… (Enter to send)'}
-            disabled={isProcessing || isRecording}
+            // Never disabled: that drops the focus to the page body, and it
+            // does not come back. The next message can be drafted while a
+            // reply is prepared; only sending waits.
+            readOnly={isRecording}
             rows={1}
-            className="input-field max-h-32 resize-none overflow-y-auto [field-sizing:content]"
+            className="input-field max-h-32 read-only:bg-gray-50 read-only:text-gray-500 resize-none overflow-y-auto [field-sizing:content]"
           />
         </div>
 
@@ -166,7 +183,7 @@ export function Composer({
         ) : (
           <button
             onClick={onSend}
-            disabled={!value.trim() || isRecording}
+            disabled={!canSend}
             aria-label="Send message"
             className={`${ROUND_BUTTON} bg-primary-600 text-white shadow-xs hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-40`}
           >

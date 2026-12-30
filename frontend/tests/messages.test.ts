@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { detectEmotion, fromServer, liveMessage, localMessageId, reconcilePersisted } from '@/lib/chat/messages'
+import { detectEmotion, fromServer, liveMessage, localMessageId, mergeHistory, reconcilePersisted } from '@/lib/chat/messages'
 import type { ChatMessage } from '@/lib/types'
 
 const server = (id: string, role: ChatMessage['role'], content: string): ChatMessage => ({
@@ -90,6 +90,50 @@ describe('reconcilePersisted', () => {
   it('returns the same array when nothing changed, so React can skip the render', () => {
     const local = [liveMessage('user', 'unsent')]
     expect(reconcilePersisted(local, [])).toBe(local)
+  })
+})
+
+describe('mergeHistory', () => {
+  const old = [server('1', 'user', 'ok'), server('2', 'assistant', 'sure'), server('3', 'user', 'bye'), server('4', 'assistant', 'later')]
+  const ids = (out: { id: string }[]) => out.map((m) => m.id)
+
+  it('is just the history when nothing has been said here', () => {
+    expect(ids(mergeHistory(old, []))).toEqual(['1', '2', '3', '4'])
+  })
+
+  it('puts the history in front of messages the server has not stored', () => {
+    const local = [liveMessage('user', 'new question'), liveMessage('assistant', 'new answer')]
+    expect(mergeHistory(old, local)).toEqual([...fromServer(old), ...local])
+  })
+
+  it('shows messages that are already stored once, with their ids', () => {
+    const local = [liveMessage('user', 'new question '), liveMessage('assistant', 'new answer')]
+    const rows = [...old, server('5', 'user', 'new question'), server('6', 'assistant', 'new answer')]
+    expect(ids(mergeHistory(rows, local))).toEqual(['1', '2', '3', '4', '5', '6'])
+  })
+
+  it('keeps a reply that is not stored yet behind its stored question', () => {
+    const reply = liveMessage('assistant', 'new answer')
+    const out = mergeHistory([...old, server('5', 'user', 'new question')], [liveMessage('user', 'new question'), reply])
+    expect(ids(out)).toEqual(['1', '2', '3', '4', '5', reply.id])
+  })
+
+  it('pairs repeated text with the newest row, not with an old one', () => {
+    // 'ok' is also row 1: pairing it with that would lose or duplicate rows.
+    const reply = liveMessage('assistant', 'fine')
+    const out = mergeHistory([...old, server('5', 'user', 'ok')], [liveMessage('user', 'ok'), reply])
+    expect(ids(out)).toEqual(['1', '2', '3', '4', '5', reply.id])
+  })
+
+  it('takes the server’s version of a reply that was cut short', () => {
+    const local = [liveMessage('user', 'question'), liveMessage('assistant', 'As I was sa')]
+    const rows = [...old, server('5', 'user', 'question'), server('6', 'assistant', 'As I was saying')]
+    expect(ids(mergeHistory(rows, local))).toEqual(['1', '2', '3', '4', '5', '6'])
+  })
+
+  it('gives the same list when the same rows arrive twice', () => {
+    const once = mergeHistory(old, [])
+    expect(mergeHistory(old, once)).toEqual(once)
   })
 })
 

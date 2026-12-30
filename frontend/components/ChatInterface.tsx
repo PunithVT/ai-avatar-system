@@ -18,10 +18,10 @@ import {
   initialSpeechState, isPartialTranscription, speechReduce, speechTurnStep, type SpeechTurnEvent,
 } from '@/lib/chat/userSpeech'
 import {
-  EMOTION_CONFIG, detectEmotion, fromServer, liveMessage, reconcilePersisted, type Message,
+  EMOTION_CONFIG, detectEmotion, liveMessage, mergeHistory, reconcilePersisted, type Message,
 } from '@/lib/chat/messages'
 import { AvatarStage } from '@/components/chat/AvatarStage'
-import { MessageList } from '@/components/chat/MessageList'
+import { MessageList, type HistoryState } from '@/components/chat/MessageList'
 import { Composer } from '@/components/chat/Composer'
 import { ShortcutsDialog } from '@/components/chat/ShortcutsDialog'
 import type { Avatar, MicSignal, RtcSignal, WsMessage } from '@/lib/types'
@@ -69,6 +69,8 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   const [language, setLanguage] = useState('en')
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [sessionFailed, setSessionFailed] = useState(false)
+  // A fresh session has no history to wait for.
+  const [history, setHistory] = useState<HistoryState>(resumeSessionId ? 'loading' : 'ready')
   const [turn, dispatch] = useReducer(turnReducer, initialTurnState)
   const [speech, dispatchSpeech] = useReducer(speechReduce, initialSpeechState)
 
@@ -91,8 +93,11 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   // up, so it is also what has to take it down if the transcript never comes.
   // Only speechTurn() writes it.
   const speechTurnRef = useRef(false)
+  // Nothing is sent, spoken turns included, until a resumed conversation's
+  // messages have arrived: they could not be told apart from new ones.
+  const isLoadingHistory = history === 'loading'
   const streamMic = useStreamMic({
-    wanted: handsFree,
+    wanted: handsFree && !isLoadingHistory,
     live: player.transport === 'webrtc',
     setTrack: player.setMicTrack,
     send: sendSignal,
@@ -123,6 +128,8 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   // How many of the session's rows the server is known to hold, so the
   // post-turn id lookup can ask for the tail instead of the whole history.
   const serverRowsRef = useRef(0)
+  // Synchronous mirror of `history`, for the lookup's timer.
+  const historyRef = useRef(history)
 
   // ── Avatar still ─────────────────────────────────────────────────────────
   const { data: avatars, isError: avatarsFailed } = useQuery<Avatar[]>({
@@ -156,6 +163,24 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     dispatch({ type: 'reset' })
   }, [player, commitPartialReply])
 
+  // ── A resumed conversation's messages ────────────────────────────────────
+  const loadHistory = useCallback(async (sid: string) => {
+    const enter = (next: HistoryState) => {
+      historyRef.current = next
+      setHistory(next)
+    }
+    enter('loading')
+    try {
+      const rows = await api.getMessages(sid)
+      if (sessionIdRef.current !== sid) return
+      serverRowsRef.current = rows.length
+      setMessages((prev) => mergeHistory(rows, prev))
+      enter('ready')
+    } catch {
+      if (sessionIdRef.current === sid) enter('error')
+    }
+  }, [])
+
   // ── Persisted ids for live messages ──────────────────────────────────────
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scheduleReconcile = useCallback(() => {
@@ -163,6 +188,13 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     reconcileTimerRef.current = setTimeout(async () => {
       const sid = sessionIdRef.current
       if (!sid) return
+      if (historyRef.current !== 'ready') {
+        // Without the history, a repeated "ok" would be given the id of an
+        // old one. Fetch it instead — the last attempt failed — unless a new
+        // turn has begun; the end of that one will come back here.
+        if (historyRef.current === 'error' && !awaitingReplyRef.current) void loadHistory(sid)
+        return
+      }
       try {
         // Only the tail: the rows being looked for are the newest ones. The
         // margin re-covers recent rows in case an earlier lookup ran before
@@ -181,7 +213,7 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
         /* non-critical: messages simply stay without edit/delete for now */
       }
     }, 800)
-  }, [])
+  }, [loadHistory])
   useEffect(() => () => {
     if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current)
   }, [])
@@ -403,14 +435,7 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     onReady: (sid) => {
       sessionIdRef.current = sid
       socket.connect(sid)
-      // Restore the visible transcript (empty for a fresh session).
-      api.getMessages(sid)
-        .then((prev) => {
-          if (sessionIdRef.current !== sid) return
-          serverRowsRef.current = prev.length
-          setMessages((current) => (current.length > 0 ? reconcilePersisted(current, prev) : fromServer(prev)))
-        })
-        .catch(() => { /* history is non-critical */ })
+      if (resumeSessionId) void loadHistory(sid)
     },
     onFailed: () => {
       setSessionFailed(true)
@@ -434,6 +459,8 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     // bubble has to match what was stored or it can never be paired with its
     // database row (which is what gives it Edit and Delete).
     if (!socket.send({ type: 'text', text })) {
+      // The stage already says so, and trying again will not help.
+      if (socket.stalled === 'deactivated') return
       toast.error('Not connected to the avatar yet — try again in a moment.')
       return
     }
@@ -503,6 +530,12 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     onFailed: () => setHandsFree(false),
     levelRef,
   })
+  const toggleHandsFree = () => {
+    // One microphone at a time. Discarded rather than stopped: stopping
+    // sends, and hands-free is about to hear the same words.
+    if (!handsFree) pushToTalk.discard()
+    setHandsFree(!handsFree)
+  }
   const isRecording = pushToTalk.isRecording || handsFreeMic.isCapturing || speech.speaking
 
   // The stream microphone went away mid-utterance (fallback, hands-free
@@ -618,8 +651,12 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   // What a screen reader hears. One polite region carrying the current state
   // — announcing every streamed token would be unusable, so the reply is
   // read once, when it is complete.
-  const announcement = connectionStatus !== 'connected'
+  const announcement = socket.stalled === 'deactivated'
+    ? 'This account has been deactivated'
+    : connectionStatus !== 'connected'
     ? `Connection ${connectionStatus}`
+    : isLoadingHistory
+    ? 'Loading conversation'
     : turn.isProcessing
       ? turn.statusMsg
       : lastMessage?.role === 'assistant'
@@ -679,10 +716,13 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
                 <span className="tabular-nums">{(turn.latencyMs / 1000).toFixed(1)}s</span>
               </div>
             )}
-            <span className="text-xs text-gray-500">
-              {messages.length} message{messages.length === 1 ? '' : 's'}
-            </span>
-            {messages.length > 0 && (
+            {/* Neither a count nor an export of part of a conversation. */}
+            {history === 'ready' && (
+              <span className="text-xs text-gray-500">
+                {messages.length} message{messages.length === 1 ? '' : 's'}
+              </span>
+            )}
+            {history === 'ready' && messages.length > 0 && (
               <button
                 onClick={exportConversation}
                 className="btn-icon h-8 w-8"
@@ -697,6 +737,9 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
 
         <MessageList
           messages={messages}
+          history={history}
+          onRetryHistory={() => { if (sessionId) void loadHistory(sessionId) }}
+          retryDisabled={turn.isProcessing || isRecording}
           streamingContent={turn.streamingContent}
           isTyping={turn.isTyping}
           pendingUserText={speech.pending}
@@ -713,9 +756,11 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
           isBusy={isBusy}
           isProcessing={turn.isProcessing}
           isRecording={isRecording}
+          isPushToTalk={pushToTalk.isRecording}
+          isLoadingHistory={isLoadingHistory}
           onToggleRecording={pushToTalk.isRecording ? pushToTalk.stop : pushToTalk.start}
           handsFree={handsFree}
-          onToggleHandsFree={() => setHandsFree(!handsFree)}
+          onToggleHandsFree={toggleHandsFree}
           handsFreeLive={handsFree && micMode === 'stream'}
           levelRef={levelRef}
         />
