@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import select, text
+from starlette.websockets import WebSocketState
 
 from app.api.v1 import avatars, conversations, messages, sessions, users, voices
 from app.config import settings
@@ -529,7 +530,16 @@ async def websocket_endpoint(
         # over, its state is not ours to tear down.
         await websocket_manager.disconnect(session_id, websocket)
     except Exception as e:
-        logger.error(f"WebSocket error in session {session_id}: {e}")
+        if (
+            isinstance(e, RuntimeError)
+            and websocket.application_state is WebSocketState.DISCONNECTED
+        ):
+            # A send found the client gone before this loop did; receiving on
+            # that socket then raises "Need to call accept first". It is the
+            # same disconnect as above.
+            logger.info(f"Client disconnected from session {session_id}")
+        else:
+            logger.error(f"WebSocket error in session {session_id}: {e}")
         await websocket_manager.disconnect(session_id, websocket)
 
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
 from app.services.animator import avatar_animator
@@ -2049,6 +2049,10 @@ class ConnectionManager:
                     await ws.send_json(message)
             else:
                 await ws.send_json(message)
+        except WebSocketDisconnect:
+            # The client left mid-reply. Ordinary, and not worth an alert.
+            logger.info(f"Client gone, message not sent [{session_id}]")
+            await self.disconnect(session_id, ws)
         except Exception as e:
             logger.error(f"Send failed [{session_id}]: {e}")
             await self.disconnect(session_id, ws)
