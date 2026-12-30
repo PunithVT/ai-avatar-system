@@ -23,6 +23,35 @@ router = APIRouter()
 TMPDIR = Path(tempfile.gettempdir())
 
 
+# Signed URLs (S3 without CloudFront) stop working after this long. The page
+# keeps the ones it was given, so an hour — the default for a clip that is
+# played once — would break every picture in a tab left open.
+_IMAGE_URL_TTL_SECS = 24 * 3600
+
+
+async def _avatar_response(avatar: Avatar) -> AvatarResponse:
+    """
+    The avatar as the client sees it, with image URLs a browser can fetch.
+
+    Built per response and never written to the row: the stored URLs are the
+    plain bucket ones, which S3 answers with 403 because objects are private,
+    and a signed URL in the database would be a dead link the next day.
+    """
+    image_url = await storage_service.serving_url(avatar.s3_key, _IMAGE_URL_TTL_SECS)
+    # Every upload writes both files side by side. A row laid out any other
+    # way has no thumbnail we can name, so it shows the image itself.
+    directory, _, filename = avatar.s3_key.rpartition("/")
+    if directory and filename == "image.jpg":
+        thumbnail_url = await storage_service.serving_url(
+            f"{directory}/thumbnail.jpg", _IMAGE_URL_TTL_SECS
+        )
+    else:
+        thumbnail_url = image_url
+    return AvatarResponse.model_validate(avatar).model_copy(
+        update={"image_url": image_url, "thumbnail_url": thumbnail_url}
+    )
+
+
 def _validate_uuid(avatar_id: str) -> None:
     """
     Reject anything that isn't a UUID to keep S3 keys + filesystem paths safe.
@@ -66,6 +95,10 @@ async def upload_avatar(
     """Upload and process an avatar image."""
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File must be an image (JPG, PNG, WEBP)")
+
+    # Processing and storing the image can take seconds. The pool is shared by
+    # every request, so hand the connection back until there is a row to save.
+    await db.commit()
 
     suffix = _validate_extension(file.filename)
     file_data = await read_capped(file, settings.MAX_UPLOAD_SIZE, what="File")
@@ -140,7 +173,7 @@ async def upload_avatar(
     await db.refresh(avatar)
 
     logger.info(f"Avatar created: {avatar_id} for user {current_user.id}")
-    return avatar
+    return await _avatar_response(avatar)
 
 
 @router.get("/", response_model=List[AvatarResponse])
@@ -159,7 +192,7 @@ async def list_avatars(
         .limit(limit)
         .order_by(Avatar.created_at.desc())
     )
-    return result.scalars().all()
+    return [await _avatar_response(avatar) for avatar in result.scalars().all()]
 
 
 @router.get("/{avatar_id}", response_model=AvatarResponse)
@@ -175,7 +208,7 @@ async def get_avatar(
         raise HTTPException(status_code=404, detail="Avatar not found")
     if avatar.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorised to access this avatar")
-    return avatar
+    return await _avatar_response(avatar)
 
 
 @router.put("/{avatar_id}/voice", response_model=AvatarResponse)
@@ -214,7 +247,7 @@ async def set_avatar_voice(
         await db.commit()
         await db.refresh(avatar)
         logger.info(f"Avatar {avatar_id} voice set to: {normalized!r}")
-        return avatar
+        return await _avatar_response(avatar)
     except Exception as e:
         await db.rollback()
         logger.error(f"Failed to set voice for avatar {avatar_id}: {e}")
@@ -258,7 +291,7 @@ async def update_avatar_metadata(
         await db.commit()
         await db.refresh(avatar)
         logger.info(f"Avatar {avatar_id} metadata updated: {list(update_data.keys())}")
-        return avatar
+        return await _avatar_response(avatar)
     except Exception as e:
         await db.rollback()
         logger.error(f"Failed to update metadata for avatar {avatar_id}: {e}")
@@ -288,7 +321,7 @@ async def rename_avatar(
         await db.commit()
         await db.refresh(avatar)
         logger.info(f"Avatar {avatar_id} renamed to: {name!r}")
-        return avatar
+        return await _avatar_response(avatar)
     except Exception as e:
         await db.rollback()
         logger.error(f"Failed to rename avatar {avatar_id}: {e}")

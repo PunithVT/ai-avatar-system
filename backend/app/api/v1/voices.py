@@ -19,12 +19,15 @@ import soundfile as sf
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.users import require_current_user
 from app.config import settings
+from app.database import get_db
 from app.media_safety import RecordingTooLong, UndecodableRecording, decode_recording
 from app.models import User
 from app.uploads import read_capped
+from app.user_limits import ConcurrentLimit
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +143,7 @@ async def clone_voice(
     name: str = Form(..., description="Display name for the voice profile"),
     language: Optional[str] = Form("en"),
     current_user: User = Depends(require_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Accept an audio sample and create a named voice profile owned by the
@@ -153,6 +157,10 @@ async def clone_voice(
     lang = (language or "en").strip().lower()
     if lang not in _ALLOWED_LANGUAGES:
         raise HTTPException(status_code=400, detail=f"Unsupported language '{lang}'")
+
+    # Nothing below needs the database, and decoding is slow: end the
+    # transaction the sign-in check opened, so its pooled connection is free.
+    await db.commit()
 
     voice_id = str(uuid.uuid4())
     # Streamed with a cap: reading the whole body first and checking the
@@ -248,6 +256,7 @@ async def get_voice(
 # and let a malicious client churn the TTS engine.
 _PREVIEW_TEXT_MAX_CHARS = 240
 _PREVIEW_DEFAULT_TEXT = "Hello! This is a quick preview of my voice — what do you think?"
+_preview_limit = ConcurrentLimit(2)
 
 
 @router.post("/{voice_id}/synthesize")
@@ -256,6 +265,7 @@ async def synthesize_voice_preview(
     text: Optional[str] = Form(default=None),
     language: Optional[str] = Form(default="en"),
     current_user: User = Depends(require_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Synthesize a short sample with this voice profile and return WAV audio.
@@ -286,14 +296,19 @@ async def synthesize_voice_preview(
     if not wav_path or not Path(wav_path).exists():
         raise HTTPException(status_code=404, detail="Voice WAV missing on disk")
 
+    # Synthesis can take many seconds; do not keep a pooled connection for it.
+    await db.commit()
     try:
         from app.services.tts import tts_service
 
-        audio_bytes = await tts_service.synthesize_bytes(
-            text=sample_text,
-            speaker_wav=wav_path,
-            language=lang,
-        )
+        with _preview_limit.slot(uid):
+            audio_bytes = await tts_service.synthesize_bytes(
+                text=sample_text,
+                speaker_wav=wav_path,
+                language=lang,
+            )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Voice synthesis preview failed")
         raise HTTPException(status_code=500, detail=f"Synthesis failed: {e.__class__.__name__}")
