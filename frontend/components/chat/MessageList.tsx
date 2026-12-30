@@ -3,7 +3,7 @@
 import { memo, useLayoutEffect, useRef, useState } from 'react'
 import { Check, Clock, CloudOff, Copy, Loader2, Pencil, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { isImeKey } from '@/lib/ime'
-import { isNearEnd, mustFollow } from '@/lib/chat/follow'
+import { followAfterScroll, mustFollow } from '@/lib/chat/follow'
 import { EMOTION_CONFIG, type Message } from '@/lib/chat/messages'
 
 function Disc({ role }: { role: Message['role'] }) {
@@ -235,6 +235,7 @@ export function MessageList({
   // Whether the reader is at the end. Kept from the scroll event, because by
   // the time new content can be reacted to it has already moved the end away.
   const atEndRef = useRef(true)
+  const scrollTopRef = useRef(0)
   const previousRef = useRef<Message[]>([])
 
   // Follow the conversation, including while a reply streams in — but only
@@ -247,7 +248,10 @@ export function MessageList({
     const list = listRef.current
     if (mustFollow(previousRef.current, messages)) atEndRef.current = true
     previousRef.current = messages
-    if (list && atEndRef.current) list.scrollTop = list.scrollHeight
+    if (list && atEndRef.current) {
+      list.scrollTop = list.scrollHeight
+      scrollTopRef.current = list.scrollTop
+    }
   }, [messages, isTyping, streamingContent, pendingUserText])
 
   const isEmpty = messages.length === 0 && !streamingContent && !isTyping && !pendingUserText
@@ -255,7 +259,11 @@ export function MessageList({
   return (
     <div
       ref={listRef}
-      onScroll={(e) => { atEndRef.current = isNearEnd(e.currentTarget) }}
+      onScroll={(e) => {
+        const list = e.currentTarget
+        atEndRef.current = followAfterScroll(list, scrollTopRef.current)
+        scrollTopRef.current = list.scrollTop
+      }}
       className="messages-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4"
     >
       {!isEmpty && history === 'error' && (

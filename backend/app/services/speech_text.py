@@ -99,11 +99,17 @@ _FENCE_RE = re.compile(r"`{3,}|(?:\A|(?<=\n))[ \t]*~{3,}")
 _UNDECIDED = -1
 
 
-def _find_fence(text: str, final: bool) -> Optional[tuple[int, int]]:
+def _has_words(line: str) -> bool:
+    """Whether there is more on `line` than indentation or a list marker."""
+    return any(ch.isalpha() for ch in line)
+
+
+def _find_fence(text: str, final: bool, mid_line: bool = False) -> Optional[tuple[int, int]]:
     """
     The first code fence in `text` as (start, end), or None. `end` is
     _UNDECIDED while the fence has not closed, or while it is not yet clear
-    that it is one (```x``` on a single line is inline code).
+    that it is one (```x``` on a single line is inline code). `mid_line`
+    says that `text` continues a line which already had words on it.
     """
     pos = 0
     while m := _FENCE_RE.search(text, pos):
@@ -114,12 +120,24 @@ def _find_fence(text: str, final: bool) -> Optional[tuple[int, int]]:
         if "`" in info:
             pos = m.end() + len(info)
             continue
+        if newline < 0 and not final:
+            return m.start(), _UNDECIDED
+        # "Type ``` on its own line." is a sentence about the marks. A fence
+        # opened part-way through a line has at most a language after it.
+        line = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
+        in_a_sentence = _has_words(line) or (mid_line and "\n" not in text[: m.start()])
+        if len(info.split()) > 1 and (in_a_sentence or newline < 0):
+            pos = m.end()
+            continue
         if newline < 0:
-            return m.start(), len(text) if final else _UNDECIDED
+            return m.start(), len(text)
         mark = m.group().strip()
-        # The run of marks must be over before it can be measured.
+        # On a line of its own, or after the last line of the code. The run
+        # of marks must be over before it can be measured.
+        run = rf"{mark[0]}{{{len(mark)},}}"
         over = rf"(?!{mark[0]})" if final else rf"(?=[^{mark[0]}])"
-        closing = re.compile(rf"\n[ \t]*{mark[0]}{{{len(mark)},}}{over}").search(text, newline)
+        line_end = r"(?=\n|\Z)" if final else r"(?=\n)"
+        closing = re.compile(rf"\n[ \t]*{run}{over}|{run}[ \t]*{line_end}").search(text, newline)
         if closing:
             return m.start(), closing.end()
         return m.start(), len(text) if final else _UNDECIDED
@@ -143,6 +161,8 @@ class SpeechChunker:
     def __init__(self) -> None:
         self._buf = ""
         self._at_start = True
+        # The last piece ended part-way through a line of text.
+        self._mid_line = False
         # Nothing has been given to the synthesiser yet: be quick.
         self._first = True
 
@@ -162,6 +182,8 @@ class SpeechChunker:
         while cut := self._next_cut(final):
             piece, self._buf = self._buf[:cut], self._buf[cut:]
             self._at_start = False
+            last_line = piece.rpartition("\n")[2]
+            self._mid_line = _has_words(last_line) or (self._mid_line and "\n" not in piece)
             if self._first and any(ch.isalnum() for ch in speakable(piece)):
                 self._first = False
             pieces.append(piece)
@@ -170,7 +192,7 @@ class SpeechChunker:
     def _next_cut(self, final: bool) -> int:
         """Where the next piece ends; 0 if that cannot be said yet."""
         buf = self._buf
-        fence = _find_fence(buf, final)
+        fence = _find_fence(buf, final, self._mid_line)
         if fence is None:
             return self._cut_text(buf, final)
         start, end = fence

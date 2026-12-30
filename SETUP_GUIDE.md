@@ -405,6 +405,8 @@ docker compose logs postgres
 bash scripts/generate_secrets.sh
 docker compose up -d
 ```
+A key you typed yourself that is too short is not replaced. Empty it in `.env`
+(for example `SECRET_KEY=`) and run the same commands.
 
 **Problem**: `could not select device driver "nvidia"`
 ```bash

@@ -450,8 +450,18 @@ file is needed on a production host.
 > `JWT_SECRET_KEY` is a placeholder from the example files or the
 > documentation, because anyone could forge logins with it. Run
 > `bash scripts/generate_secrets.sh .env.prod` (`deploy-aws.sh` does this
-> itself). It replaces only placeholders; if it replaces one, everyone has to
+> itself, but see the next note). It replaces only placeholders; if it replaces one, everyone has to
 > sign in again.
+>
+> **First update with `deploy-aws.sh`.** The copy of the script already on the
+> server does none of this, and without `--update` it deletes the
+> installation. Fetch the new version first, then run it:
+>
+> ```bash
+> cd /opt/ai-avatar-system
+> git pull --ff-only origin main
+> bash scripts/deploy-aws.sh
+> ```
 >
 > **nginx.** After pulling a new `nginx.conf`, restart that container:
 > `docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart nginx`.

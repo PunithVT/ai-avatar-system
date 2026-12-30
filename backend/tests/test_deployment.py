@@ -165,10 +165,21 @@ def test_generate_secrets_never_touches_a_real_key(sandbox, tmp_path):
     assert env.read_text() == real
 
 
+def test_generate_secrets_says_when_a_key_it_keeps_is_too_short(sandbox, tmp_path):
+    real = 'SECRET_KEY="short but mine" # a comment that makes the line long enough\n'
+    env, result = _generate(sandbox, tmp_path, real + f"JWT_SECRET_KEY={'0123456789abcdef' * 4}\n")
+    assert result.returncode == 0, result.stderr
+    assert env.read_text().startswith(real)
+    assert "WARNING: SECRET_KEY " in result.stderr
+    assert "JWT_SECRET_KEY" not in result.stderr
+    assert "short but mine" not in result.stderr
+
+
 @pytest.mark.parametrize(
     "line",
     [
         "JWT_SECRET_KEY=",
+        'JWT_SECRET_KEY="generate-with-openssl-rand-hex-32" # fill me in',
         "JWT_SECRET_KEY=   # fill me in",
         'JWT_SECRET_KEY="Generate-With-openssl-rand-hex-32"',
         "JWT_SECRET_KEY=your-super-secret-key-change-this\r",

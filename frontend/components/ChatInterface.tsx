@@ -130,6 +130,8 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   const serverRowsRef = useRef(0)
   // Synchronous mirror of `history`, for the lookup's timer.
   const historyRef = useRef(history)
+  // Mirrors `isRecording` below: the user is talking, by any microphone.
+  const talkingRef = useRef(false)
 
   // ── Avatar still ─────────────────────────────────────────────────────────
   const { data: avatars, isError: avatarsFailed } = useQuery<Avatar[]>({
@@ -185,9 +187,15 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scheduleReconcile = useCallback(() => {
     if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current)
-    reconcileTimerRef.current = setTimeout(async () => {
+    const run = async () => {
       const sid = sessionIdRef.current
       if (!sid) return
+      if (historyRef.current === 'error' && talkingRef.current) {
+        // Loading the history switches the microphone off, and would cut
+        // them off mid-sentence. Wait until they have finished.
+        reconcileTimerRef.current = setTimeout(run, 800)
+        return
+      }
       if (historyRef.current !== 'ready') {
         // Without the history, a repeated "ok" would be given the id of an
         // old one. Fetch it instead — the last attempt failed — unless a new
@@ -212,7 +220,8 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
       } catch {
         /* non-critical: messages simply stay without edit/delete for now */
       }
-    }, 800)
+    }
+    reconcileTimerRef.current = setTimeout(run, 800)
   }, [loadHistory])
   useEffect(() => () => {
     if (reconcileTimerRef.current) clearTimeout(reconcileTimerRef.current)
@@ -537,6 +546,7 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
     setHandsFree(!handsFree)
   }
   const isRecording = pushToTalk.isRecording || handsFreeMic.isCapturing || speech.speaking
+  useEffect(() => { talkingRef.current = isRecording }, [isRecording])
 
   // The stream microphone went away mid-utterance (fallback, hands-free
   // switched off, a long-hidden tab). The server discards what it was

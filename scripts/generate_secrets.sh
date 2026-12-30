@@ -28,7 +28,11 @@ current_value() {
     { line = $0; sub(/\r$/, "", line); sub(/^[ \t]*(export[ \t]+)?/, "", line) }
     line ~ "^" key "[ \t]*=" {
       sub(/^[^=]*=[ \t]*/, "", line)
-      sub(/^["\047]/, "", line); sub(/["\047]$/, "", line)
+      quote = substr(line, 1, 1)
+      if (quote == "\"" || quote == "\047") {
+        line = substr(line, 2)
+        if (index(line, quote)) line = substr(line, 1, index(line, quote) - 1)
+      } else sub(/[ \t]+#.*$/, "", line)
       if (line ~ /^#/) line = ""
       value = line
     }
@@ -48,7 +52,14 @@ TMP=""
 trap '[ -z "$TMP" ] || rm -f "$TMP"' EXIT
 
 for key in SECRET_KEY JWT_SECRET_KEY; do
-  is_placeholder "$(current_value "$key")" || continue
+  current="$(current_value "$key")"
+  if ! is_placeholder "$current"; then
+    if [ "${#current}" -lt 32 ]; then
+      echo "WARNING: $key in $ENV_FILE is shorter than 32 characters, so the app will refuse to start." >&2
+      echo "         It was left alone. To get a generated key, empty it ($key=) and run this again." >&2
+    fi
+    continue
+  fi
   secret="$(openssl rand -hex 32)"
   # Written beside the original and moved over it, so an interruption cannot
   # leave half a file. `cp -p` keeps its permissions. (Not `sed -i`: the GNU

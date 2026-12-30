@@ -94,7 +94,6 @@ def _write_private_bytes(path: Path, data: bytes) -> None:
         pass
 
 
-
 # Conversation memory cap — keep the most recent N user/assistant pairs.
 # System prompt is stored separately so it survives trimming.
 MAX_CONTEXT_MESSAGES = 60

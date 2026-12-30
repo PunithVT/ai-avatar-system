@@ -161,6 +161,32 @@ CASES = {
         "Please run ```npm install``` first. Then start it.",
         ["Please run ```npm install``` first.", "Then start it."],
     ),
+    "marks-mentioned-in-a-sentence": (
+        "To start a code block, type ``` on its own line.\nThen write your code. Close it the same way.",
+        [
+            "To start a code block,",
+            "type ``` on its own line.",
+            "Then write your code.",
+            "Close it the same way.",
+        ],
+    ),
+    "marks-mentioned-after-a-cut": (
+        "You can do it like this. ``` on its own line opens one.\nThen write your code. Close it.",
+        [
+            "You can do it like this.",
+            "``` on its own line opens one.",
+            "Then write your code.",
+            "Close it.",
+        ],
+    ),
+    "fence-with-a-title-in-a-list": (
+        "Here are the steps.\n- ```js title=a b\nx. y. z\n```\nThat is all of it.",
+        ["Here are the steps.", "-", "```js title=a b\nx. y. z\n```", "That is all of it."],
+    ),
+    "fence-closed-on-the-last-line-of-code": (
+        "Run this: ```bash\nls -la```\nThis lists every file. Try it now.",
+        ["Run this:", "```bash\nls -la```", "This lists every file.", "Try it now."],
+    ),
     "emoji": (
         "That sounds wonderful! 🙂 Let us begin 👩‍👩‍👧. 1️⃣ is first.",
         ["That sounds wonderful!", "🙂 Let us begin 👩‍👩‍👧.", "1️⃣ is first."],
@@ -404,6 +430,9 @@ def test_the_length_bars_are_met_in_speech_not_characters():
         ("```", ""),
         ("~~~\nx\n~~~", ""),
         ("````md\n```\nx\n```\n````", ""),
+        ("Run this: ```bash\nls -la```\nIt lists files.", "Run this: \nIt lists files."),
+        ("type ``` on its own line.", "type on its own line."),
+        ("Type ``` on its own line.\nThen code.", "Type on its own line.\nThen code."),
         ("Before.\n```\nx\n```\nAfter.", "Before.\n\nAfter."),
         # emoji
         ("Lovely 🙂! See you 👋🏽", "Lovely! See you"),
