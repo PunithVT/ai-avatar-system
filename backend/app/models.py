@@ -42,7 +42,12 @@ class User(Base):
     # --autogenerate` emitted a spurious "drop server default" operation, and
     # autogenerate that cries wolf is autogenerate nobody reads.
     is_guest = Column(Boolean, default=False, server_default=sa.false(), nullable=False, index=True)
+    # Carried in every JWT as the `ver` claim and bumped on a password change,
+    # which is what makes the tokens issued before it stop working.
+    token_version = Column(Integer, default=0, server_default="0", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # For a guest this doubles as "last seen": authenticated requests move it
+    # forward (see require_current_user) and the retention sweep reads it.
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
     # Relationships

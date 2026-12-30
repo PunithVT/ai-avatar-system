@@ -151,6 +151,13 @@ TRIM_CONTEXT_TO = 40
 # teardown). Distinct from 1000 so the client knows NOT to reconnect — two
 # tabs reconnecting in response to each other would never stop.
 WS_CLOSE_SUPERSEDED = 4409
+# The account was deactivated. Not 4401: the client signs out on that, and a
+# guest who is signed out has lost the account even if it is reactivated.
+WS_CLOSE_DEACTIVATED = 4403
+# The token this socket was opened with has been revoked. Deliberately a
+# standard code the client answers by reconnecting: the user who changed their
+# password has a new token and carries on; a stolen one fails the handshake.
+WS_CLOSE_REAUTHENTICATE = 1012
 
 # WebRTC signalling bounds. A browser's audio+video offer with every candidate
 # inlined is 3-6 KB; 64 KB is far past any real one and still small enough to
@@ -2896,6 +2903,53 @@ class ConnectionManager:
             self.session_data[session_id]["language"] = lang
             logger.info(f"Language set [{session_id}]: {lang}")
 
+    # ── account changes ───────────────────────────────────────────────────────
+
+    async def close_user(self, user_id: str, code: int) -> int:
+        """Close every connection `user_id` has open. Returns how many."""
+        doomed = [
+            (sid, self.active_connections[sid])
+            for sid, data in self.session_data.items()
+            if data.get("user_id") == user_id and sid in self.active_connections
+        ]
+
+        async def _close(session_id: str, ws: WebSocket) -> None:
+            # Before disconnect(), whose own close would send a plain 1000.
+            await self._close_quietly(ws, code)
+            await self.disconnect(session_id, ws)
+
+        await asyncio.gather(*(_close(sid, ws) for sid, ws in doomed), return_exceptions=True)
+        return len(doomed)
+
+    async def drop_deactivated(self) -> int:
+        """
+        Close the connections of accounts deactivated since they connected.
+
+        Deactivating is how an operator stops an abusive account, and the
+        handshake only stops it reconnecting: a socket already open went on
+        using the LLM and the GPU. One query covers everyone connected.
+        """
+        user_ids = {d["user_id"] for d in self.session_data.values() if d.get("user_id")}
+        if not user_ids:
+            return 0
+
+        from sqlalchemy import select
+
+        from app.database import AsyncSessionLocal
+        from app.models import User
+
+        async with AsyncSessionLocal() as db:
+            inactive = (
+                await db.scalars(
+                    select(User.id).where(User.id.in_(user_ids), User.is_active.is_not(True))
+                )
+            ).all()
+        closed = 0
+        for user_id in inactive:
+            closed += await self.close_user(user_id, WS_CLOSE_DEACTIVATED)
+            logger.warning(f"Closed the connections of deactivated user {user_id}")
+        return closed
+
     # ── stale session cleanup ─────────────────────────────────────────────────
 
     async def cleanup_stale(self) -> int:
@@ -2965,6 +3019,10 @@ class ConnectionManager:
                         except (asyncio.TimeoutError, Exception):
                             logger.info(f"WS keepalive failed for {session_id} — disconnecting")
                             await self.disconnect(session_id, ws)
+                    # Bounded: a slow database must not hold up the pings.
+                    await asyncio.wait_for(
+                        self.drop_deactivated(), timeout=settings.WS_PING_TIMEOUT
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:

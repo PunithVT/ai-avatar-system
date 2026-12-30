@@ -239,6 +239,43 @@ def _purge_voice_profiles(user_ids: set) -> int:
     return len(doomed)
 
 
+def _idle_guests(cutoff: datetime):
+    """
+    SELECT the ids of guests with no sign of life since `cutoff`.
+
+    Signs of life are the account itself — `updated_at` moves whenever a guest
+    makes an authenticated request — and anything recent in what it owns. The
+    second half covers a conversation held over a WebSocket, which makes no
+    requests: one resumed in an old session leaves only its messages.
+    """
+    from sqlalchemy import func, or_, select
+
+    from app.models import Avatar, Message, User
+    from app.models import Session as SessionModel
+
+    recent_session = select(SessionModel.id).where(
+        SessionModel.user_id == User.id,
+        or_(SessionModel.started_at >= cutoff, SessionModel.ended_at >= cutoff),
+    )
+    recent_message = (
+        select(Message.id)
+        .join(SessionModel, SessionModel.id == Message.session_id)
+        .where(SessionModel.user_id == User.id, Message.created_at >= cutoff)
+    )
+    recent_avatar = select(Avatar.id).where(
+        Avatar.user_id == User.id,
+        or_(Avatar.created_at >= cutoff, Avatar.updated_at >= cutoff),
+    )
+    return select(User.id).where(
+        User.is_guest.is_(True),
+        User.created_at < cutoff,
+        func.coalesce(User.updated_at, User.created_at) < cutoff,
+        ~recent_session.exists(),
+        ~recent_message.exists(),
+        ~recent_avatar.exists(),
+    )
+
+
 @celery_app.task(name="cleanup_guest_accounts")
 def cleanup_guest_accounts_task():
     """
@@ -246,10 +283,8 @@ def cleanup_guest_accounts_task():
 
     Guests get a real user row so that per-user ownership checks isolate
     their data, which means the table would otherwise grow by one row per
-    visitor forever. A guest is reapable once BOTH its account and its most
-    recent session are older than GUEST_RETENTION_HOURS — checking the
-    session too keeps us from deleting someone who is mid-conversation on a
-    long-lived account.
+    visitor forever. A guest is reapable once nothing it does or owns is newer
+    than GUEST_RETENTION_HOURS (see _idle_guests).
 
     Avatars, sessions, messages and conversations all cascade from the user
     row (ondelete="CASCADE" plus the ORM relationships), so removing the
@@ -257,7 +292,7 @@ def cleanup_guest_accounts_task():
     """
     import asyncio
 
-    from sqlalchemy import delete, func, select
+    from sqlalchemy import delete, select
 
     from app.database import AsyncSessionLocal
     from app.models import Avatar, User
@@ -271,23 +306,7 @@ def cleanup_guest_accounts_task():
 
     async def _sweep() -> int:
         async with AsyncSessionLocal() as db:
-            # Most recent activity per guest, treating "no sessions at all"
-            # as the account's own creation time.
-            last_activity = (
-                select(
-                    User.id.label("uid"),
-                    func.coalesce(
-                        func.max(func.coalesce(SessionModel.ended_at, SessionModel.started_at)),
-                        User.created_at,
-                    ).label("seen"),
-                )
-                .outerjoin(SessionModel, SessionModel.user_id == User.id)
-                .where(User.is_guest.is_(True))
-                .group_by(User.id, User.created_at)
-                .subquery()
-            )
-            stale = select(last_activity.c.uid).where(last_activity.c.seen < cutoff)
-            ids = (await db.execute(stale)).scalars().all()
+            ids = (await db.execute(_idle_guests(cutoff))).scalars().all()
             if not ids:
                 return 0
 

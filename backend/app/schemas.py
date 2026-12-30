@@ -68,7 +68,8 @@ class UserUpdate(BaseModel):
     password: Optional[str] = Field(
         default=None, min_length=_PASSWORD_MIN, max_length=_PASSWORD_MAX
     )
-    # Required to change the password of an account that already has one.
+    # Required to change the password or the email of an account that already
+    # has a password.
     # (A guest has no password to confirm.)
     current_password: Optional[str] = Field(default=None, max_length=_PASSWORD_MAX)
 
@@ -82,6 +83,12 @@ class UserResponse(UserBase):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class UserUpdateResponse(UserResponse):
+    # Set only when the password changed: that revokes every token issued so
+    # far, the caller's included, and this is the replacement.
+    access_token: Optional[str] = None
 
 
 # Avatar Schemas

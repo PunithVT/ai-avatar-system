@@ -168,8 +168,6 @@ async def test_guest_retention_sweep_deletes_only_idle_guests(db_session, monkey
     """
     from datetime import datetime, timedelta, timezone
 
-    from sqlalchemy import func, select
-
     from app.api.v1.users import get_password_hash
     from app.config import settings
     from app.models import Session as SessionModel
@@ -220,28 +218,10 @@ async def test_guest_retention_sweep_deletes_only_idle_guests(db_session, monkey
     )
     await db_session.commit()
 
-    # Exercise the same selection logic the Celery task runs, against the
-    # test session (the task opens its own engine, which the in-memory test
-    # DB does not share).
+    from app.celery_app import _idle_guests
+
     cutoff = now - timedelta(hours=settings.GUEST_RETENTION_HOURS)
-    last_activity = (
-        select(
-            User.id.label("uid"),
-            func.coalesce(
-                func.max(func.coalesce(SessionModel.ended_at, SessionModel.started_at)),
-                User.created_at,
-            ).label("seen"),
-        )
-        .outerjoin(SessionModel, SessionModel.user_id == User.id)
-        .where(User.is_guest.is_(True))
-        .group_by(User.id, User.created_at)
-        .subquery()
-    )
-    doomed = set(
-        (await db_session.execute(select(last_activity.c.uid).where(last_activity.c.seen < cutoff)))
-        .scalars()
-        .all()
-    )
+    doomed = set((await db_session.execute(_idle_guests(cutoff))).scalars().all())
 
     assert "guest-idle" in doomed, "an idle guest must be reaped"
     assert "guest-active" not in doomed, "a guest with a live session must survive"

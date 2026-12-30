@@ -332,7 +332,10 @@ class Settings(BaseSettings):
     # Guest accounts. "Continue as Guest" mints a real (anonymous) user row
     # so the ordinary per-user ownership checks scope a guest's data to just
     # that guest. They are disposable: the daily cleanup task deletes guest
-    # users whose sessions have all been idle longer than this.
+    # users who have done nothing at all for longer than this. A guest cannot
+    # sign in again, so their token has to outlive the account: it lasts at
+    # least this long plus a day (see guest_token_hours) and is renewed while
+    # the app is in use.
     GUEST_ACCOUNTS_ENABLED: bool = True
     GUEST_RETENTION_HOURS: int = 48
 
@@ -403,6 +406,15 @@ class Settings(BaseSettings):
     # URLs
     FRONTEND_URL: str = "http://localhost:3000"
     BACKEND_URL: str = "http://localhost:8000"
+
+    @property
+    def guest_token_hours(self) -> int:
+        """
+        Lifetime of a guest's token and cookie. The extra day covers the
+        sweep, which runs daily: a guest is never locked out of an account
+        that still exists and could still be renewed.
+        """
+        return max(self.JWT_EXPIRATION_HOURS, self.GUEST_RETENTION_HOURS + 24)
 
     @field_validator("CORS_ORIGINS", "ALLOWED_EXTENSIONS", mode="before")
     @classmethod

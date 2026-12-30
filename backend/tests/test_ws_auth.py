@@ -13,11 +13,20 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import main
 from app.api.v1.users import create_access_token
-from app.models import Avatar, Session
+from app.models import Avatar, Session, User
 
 
 async def _seed_session(sessionmaker, user_id: str) -> str:
     async with sessionmaker() as db:
+        # The handshake reads the owner's row too (active? token revoked?).
+        db.add(
+            User(
+                id=user_id,
+                email=f"{user_id}@example.com".lower(),
+                username=user_id,
+                hashed_password="x",
+            )
+        )
         avatar = Avatar(
             user_id=user_id,
             name="A",

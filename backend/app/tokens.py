@@ -17,6 +17,7 @@ algorithm-confusion, `alg: none`, malformed and empty input.
 """
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -33,6 +34,14 @@ logger = logging.getLogger(__name__)
 # a malformed or hand-rolled token can't become a permanent credential. Both
 # PyJWT and python-jose accept an exp-less token by default — this closes that.
 _REQUIRED_CLAIMS = ["exp", "sub"]
+
+
+@dataclass(frozen=True)
+class TokenIdentity:
+    """Who a verified token speaks for, and which token version it is from."""
+
+    user_id: str
+    version: int
 
 
 def create_access_token(data: dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
@@ -72,16 +81,30 @@ def decode_token(token: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def subject_from_token(token: str) -> Optional[str]:
+def identity_from_token(token: str) -> Optional[TokenIdentity]:
     """
-    Return the `sub` claim (the user id) of a valid token, else None.
+    Return the user id and token version of a valid token, else None.
 
-    The isinstance check is load-bearing: `sub` reaches database queries and
+    The caller must still compare the version with the account's
+    `token_version`; a signature alone does not say the token was not revoked
+    by a password change.
+
+    The isinstance checks are load-bearing: `sub` reaches database queries and
     ownership comparisons, so a token carrying a non-string `sub` must not be
-    handed onward as if it were a user id.
+    handed onward as if it were a user id. A token from before versions
+    existed has no `ver` and counts as version 0.
     """
     payload = decode_token(token)
     if payload is None:
         return None
     sub = payload.get("sub")
-    return sub if isinstance(sub, str) else None
+    version = payload.get("ver", 0)
+    if not isinstance(sub, str) or type(version) is not int:
+        return None
+    return TokenIdentity(user_id=sub, version=version)
+
+
+def subject_from_token(token: str) -> Optional[str]:
+    """Return the `sub` claim (the user id) of a valid token, else None."""
+    identity = identity_from_token(token)
+    return identity.user_id if identity else None
