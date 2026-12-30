@@ -19,6 +19,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
 from app.media_safety import RecordingTooLong, UndecodableRecording
+from app.schemas import MAX_TEXT_INPUT_LEN
 from app.services.animator import avatar_animator
 from app.services.llm import (
     LLMAuthError,
@@ -130,9 +131,6 @@ def _drain_chunks(buf: str, sep_re: "re.Pattern[str]", min_len: int, max_len: in
 
     return chunks, buf
 
-
-# Per-message input cap. Long inputs waste LLM tokens and create DoS surface.
-MAX_TEXT_INPUT_LEN = 4000
 
 # Conversation memory cap — keep the most recent N user/assistant pairs.
 # System prompt is stored separately so it survives trimming.

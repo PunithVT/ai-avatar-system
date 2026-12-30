@@ -1,5 +1,6 @@
+import json
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -20,6 +21,15 @@ _PASSWORD_MAX = 128
 _USERNAME_MIN = 3
 _USERNAME_MAX = 39
 _USERNAME_PATTERN = r"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$"
+
+
+# Longest message a user may send, by WebSocket or REST. Long inputs waste LLM
+# tokens and create DoS surface, and one limit serves both paths because a
+# message stored by REST is replayed to the LLM by the WebSocket.
+MAX_TEXT_INPUT_LEN = 4000
+
+# Serialized size of a session's free-form settings.
+_SESSION_SETTINGS_MAX_CHARS = 8000
 
 
 def _normalize_email(value: Optional[str]) -> Optional[str]:
@@ -97,6 +107,13 @@ class SessionCreate(BaseModel):
     avatar_id: str
     settings: Optional[Dict[str, Any]] = None
 
+    @field_validator("settings")
+    @classmethod
+    def _bounded_settings(cls, value):
+        if value and len(json.dumps(value)) > _SESSION_SETTINGS_MAX_CHARS:
+            raise ValueError(f"settings must not exceed {_SESSION_SETTINGS_MAX_CHARS} characters")
+        return value
+
 
 class SessionResponse(BaseModel):
     id: str
@@ -117,6 +134,10 @@ class MessageBase(BaseModel):
 
 
 class MessageCreate(MessageBase):
+    # Bounded here and not on MessageBase: an assistant reply, which the
+    # response model also carries, may well be longer.
+    content: str = Field(..., min_length=1, max_length=MAX_TEXT_INPUT_LEN)
+    content_type: Literal["text", "audio", "video"] = "text"
     session_id: str
 
 
