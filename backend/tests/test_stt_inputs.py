@@ -38,7 +38,10 @@ class FakeModel:
 
 
 @pytest.fixture
-def stt():
+def stt(monkeypatch):
+    # The recordings here are stand-ins too; tests/test_media_safety.py checks
+    # real ones.
+    monkeypatch.setattr("app.services.stt.check_recording", lambda source: None)
     service = STTService()
     service.provider = "whisper"
     service.model = FakeModel()

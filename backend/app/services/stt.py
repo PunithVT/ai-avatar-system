@@ -20,6 +20,7 @@ import numpy as np
 import soundfile as sf
 
 from app.config import settings
+from app.media_safety import check_recording
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +224,10 @@ class STTService:
             # 16 kHz mono internally, so no librosa pass is needed.
             source = io.BytesIO(audio_data) if isinstance(audio_data, bytes) else audio_data
             try:
+                # faster-whisper opens the file with no limits on what it may
+                # be. A refusal lands in the fallback below, which is safe:
+                # libsndfile reads recordings only, never playlists.
+                check_recording(audio_data)
                 segments, info = self.model.transcribe(
                     source,
                     language=language,

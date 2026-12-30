@@ -5,11 +5,54 @@ from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+# Decoded size, not file size: a 500 KB PNG can describe 169 megapixels, which
+# took the process to 2 GB. Above any 50 MP phone camera.
+MAX_IMAGE_PIXELS = 64_000_000
+
+
+class InvalidImageError(ValueError):
+    """The upload is not an image we accept. The message is safe to show."""
+
+
+def _allowed_formats() -> list[str]:
+    """Pillow's names for the formats behind ALLOWED_EXTENSIONS."""
+    known = Image.registered_extensions()
+    names = {known.get("." + e.lower().lstrip(".")) for e in settings.ALLOWED_EXTENSIONS}
+    return sorted(n for n in names if n)
+
+
+def _open_image(path: str) -> Image.Image:
+    """
+    Open and fully decode an uploaded image, upright.
+
+    Pillow picks a decoder from the contents, whatever the extension, and it
+    knows dozens — an EPS renamed to .jpg was handed to Ghostscript. Only the
+    advertised formats are tried.
+    """
+    try:
+        image = Image.open(path, formats=_allowed_formats())
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise InvalidImageError(
+                f"Image is too large ({image.width}x{image.height}). "
+                f"Maximum is {MAX_IMAGE_PIXELS // 1_000_000} megapixels."
+            )
+        # Phones store portrait photos sideways plus a rotation tag. The tag
+        # does not survive the re-encode, so it has to be applied here.
+        return ImageOps.exif_transpose(image)
+    except InvalidImageError:
+        raise
+    except Image.DecompressionBombError as e:
+        raise InvalidImageError("Image is too large") from e
+    except (OSError, SyntaxError, ValueError) as e:
+        # Unidentified, truncated or corrupt: Pillow uses all three.
+        raise InvalidImageError("File is not a valid image (JPG, PNG, WEBP)") from e
 
 
 class AvatarProcessor:
@@ -44,7 +87,7 @@ class AvatarProcessor:
             logger.info(f"Processing avatar image: {image_path}")
 
             # Load image
-            image = Image.open(image_path)
+            image = _open_image(image_path)
 
             # Convert to RGB
             if image.mode != "RGB":
@@ -106,6 +149,9 @@ class AvatarProcessor:
             logger.info(f"Avatar processed successfully: {output_path}")
             return output_path, metadata
 
+        except InvalidImageError as e:
+            logger.warning(f"Avatar image refused: {e}")
+            raise
         except Exception as e:
             logger.error(f"Failed to process avatar image: {e}")
             raise

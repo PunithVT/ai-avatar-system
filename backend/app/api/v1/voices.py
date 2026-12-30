@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,7 @@ from sqlalchemy import update
 
 from app.api.v1.users import require_current_user
 from app.config import settings
+from app.media_safety import RECORDING_INPUT_ARGS
 from app.models import User
 from app.uploads import read_capped
 
@@ -125,6 +127,66 @@ def _owned(entry: dict, uid: str) -> bool:
     return owner is not None and owner == uid
 
 
+class _UndecodableAudio(Exception):
+    """The upload is not a recording we can read."""
+
+
+def _store_reference(audio_bytes: bytes, wav_path: Path) -> float:
+    """
+    Decode an upload to `wav_path` and return its duration. Blocking.
+
+    At most one second past the limit is ever decoded: enough to tell that a
+    sample is too long, without a small, highly compressed upload expanding
+    into hours of audio in memory or on disk.
+    """
+    limit = MAX_DURATION_SECS + 1
+    try:
+        # WAV, FLAC, OGG
+        with sf.SoundFile(io.BytesIO(audio_bytes)) as f:
+            data, samplerate = f.read(frames=limit * f.samplerate), f.samplerate
+        sf.write(str(wav_path), data, samplerate)
+    except Exception as sf_err:
+        logger.debug(f"soundfile could not read audio, falling back to ffmpeg: {sf_err}")
+        # A directory of its own, never VOICE_DIR: nothing the upload could
+        # name is next to it (see app/media_safety.py).
+        with tempfile.TemporaryDirectory(prefix="voice-upload-") as tmp:
+            raw_path = Path(tmp) / "upload"
+            raw_path.write_bytes(audio_bytes)
+            try:
+                subprocess.run(
+                    # 24kHz mono — matches Chatterbox's recommended reference format
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        *RECORDING_INPUT_ARGS,
+                        "-i",
+                        str(raw_path),
+                        "-vn",
+                        "-t",
+                        str(limit),
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        str(wav_path),
+                    ],
+                    capture_output=True,
+                    check=True,
+                    timeout=30,
+                )
+            except subprocess.CalledProcessError as e:
+                raise _UndecodableAudio(e.stderr.decode(errors="replace")[-2000:]) from e
+            except subprocess.TimeoutExpired as e:
+                raise _UndecodableAudio("ffmpeg timed out") from e
+    try:
+        return round(sf.info(str(wav_path)).duration, 1)
+    except Exception as e:
+        raise _UndecodableAudio(f"converted file is not a valid WAV: {e}") from e
+
+
 @router.post("/clone")
 async def clone_voice(
     audio: UploadFile = File(..., description="Audio sample (WAV/WebM/MP3, 10–60 seconds)"),
@@ -154,86 +216,32 @@ async def clone_voice(
     if len(audio_bytes) < 1000:
         raise HTTPException(status_code=400, detail="Audio sample too short or empty")
 
-    # Convert to WAV if needed and save as reference file
+    wav_path = VOICE_DIR / f"{voice_id}.wav"
     try:
-        wav_path = VOICE_DIR / f"{voice_id}.wav"
-
-        # Try reading with soundfile (handles WAV, FLAC, OGG)
-        try:
-            # Decoding and re-encoding up to a minute of audio is real CPU
-            # time; keep it off the event loop that is streaming every live
-            # conversation.
-            def _to_wav() -> None:
-                data, samplerate = sf.read(io.BytesIO(audio_bytes))
-                sf.write(str(wav_path), data, samplerate)
-
-            await asyncio.to_thread(_to_wav)
-        except Exception as sf_err:
-            logger.debug(f"soundfile could not read audio, falling back to ffmpeg: {sf_err}")
-            # Fallback: save raw bytes and let ffmpeg handle conversion
-            raw_path = VOICE_DIR / f"{voice_id}_raw"
-            raw_path.write_bytes(audio_bytes)
-            try:
-                await asyncio.to_thread(
-                    subprocess.run,
-                    # 24kHz mono — matches Chatterbox's recommended reference format
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-i",
-                        str(raw_path),
-                        "-ar",
-                        "24000",
-                        "-ac",
-                        "1",
-                        str(wav_path),
-                    ],
-                    capture_output=True,
-                    check=True,
-                    timeout=30,
-                )
-                raw_path.unlink(missing_ok=True)
-            except subprocess.CalledProcessError as e:
-                logger.warning(
-                    f"ffmpeg conversion failed for {voice_id}: {e.stderr.decode(errors='replace')}"
-                )
-                raw_path.unlink(missing_ok=True)
-                raise HTTPException(
-                    status_code=422, detail="Could not decode audio. Please upload WAV or WebM."
-                )
-            except Exception as ffmpeg_err:
-                logger.warning(f"ffmpeg error for {voice_id}: {ffmpeg_err}")
-                raw_path.unlink(missing_ok=True)
-                raise HTTPException(
-                    status_code=422, detail="Could not decode audio. Please upload WAV or WebM."
-                )
-
-        # Validate the output WAV is actually readable
-        try:
-            info = sf.info(str(wav_path))
-            duration = round(info.duration, 1)
-        except Exception as e:
-            wav_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=422, detail=f"Converted audio file is not a valid WAV: {e}"
-            )
-
+        # Decoding and re-encoding up to a minute of audio is real CPU time;
+        # keep it off the event loop that is streaming every live conversation.
+        duration = await asyncio.to_thread(_store_reference, audio_bytes, wav_path)
         if duration < MIN_DURATION_SECS:
-            wav_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=400,
                 detail=f"Sample too short ({duration}s). Please record at least {MIN_DURATION_SECS} seconds.",
             )
         if duration > MAX_DURATION_SECS:
-            wav_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=400,
-                detail=f"Sample too long ({duration}s). Maximum {MAX_DURATION_SECS} seconds allowed.",
+                detail=f"Sample too long. Maximum {MAX_DURATION_SECS} seconds allowed.",
             )
-
     except HTTPException:
+        wav_path.unlink(missing_ok=True)
         raise
+    except _UndecodableAudio as e:
+        wav_path.unlink(missing_ok=True)
+        logger.warning(f"Could not decode voice sample {voice_id}: {e}")
+        raise HTTPException(
+            status_code=422, detail="Could not decode audio. Please upload WAV or WebM."
+        )
     except Exception:
+        wav_path.unlink(missing_ok=True)
         logger.exception("Voice cloning storage error")
         raise HTTPException(status_code=500, detail="Failed to process audio")
 
