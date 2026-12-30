@@ -74,13 +74,17 @@ echo "[startup] Starting uvicorn..."
 # "172.16.0.0/12" would never match and would leave the bug in place. "*"
 # is the working choice for this topology.
 #
-# SAFETY PRECONDITION: "*" means "trust X-Forwarded-For from anyone", which
-# is only sound because this service is never reachable directly — neither
-# docker-compose.yml nor docker-compose.prod.yml publishes a port for the
-# backend, so nginx is the sole ingress. (docker-compose.override.yml, the
-# development file, publishes it on 127.0.0.1 only.) If you ever expose this
-# container directly, override FORWARDED_ALLOW_IPS with the proxy's literal
-# address: otherwise a client can spoof X-Forwarded-For and forge its
+# SAFETY PRECONDITION: "*" means "trust X-Forwarded-For from anyone, and take
+# its FIRST address", which is only sound because of two things together:
+#   1. this service is never reachable directly — neither docker-compose.yml
+#      nor docker-compose.prod.yml publishes a port for the backend, so nginx
+#      is the sole ingress; and
+#   2. nginx overwrites the header with the address it saw (nginx.conf). When
+#      it appended instead, the client's own value came first and was believed.
+# (docker-compose.override.yml, the development file, publishes the backend on
+# 127.0.0.1 only.) If you ever expose this container directly, or put a proxy
+# that appends in front of it, override FORWARDED_ALLOW_IPS with the proxy's
+# literal address: otherwise a client can spoof X-Forwarded-For and forge its
 # rate-limit identity at will.
 #
 # ONE WORKER, deliberately. This is not an ordinary stateless web app:
