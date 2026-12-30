@@ -46,6 +46,10 @@ websockets==17.4
 # WebRTC media delivery (MEDIA_TRANSPORT=webrtc; off by default). Pure-Python
 # stack; shares PyAV with faster-whisper and resolves to the same version.
 aiortc==1.16.0
+# Transitive, capped: with cryptography 51 aiortc 1.16's DTLS handshake never
+# completes, so every stream connects its network path and then times out.
+# aiortc 1.18 works with 51 — drop this line together with that upgrade.
+cryptography>=50.0.2,<51
 # Voice-agent framework. Used for its turn-taking components — Silero voice
 # activity detection and the Smart Turn end-of-turn model — rather than
 # re-implementing them. Installing it is what moved numpy (1.26.3 → 1.26.4),
@@ -147,7 +151,7 @@ sentry-sdk==2.8.0
 # release with open advisories: filelock (via torch / huggingface-hub, 17),
 # tornado (via flower, 3), dnspython (via email-validator, 1). filelock's
 # fixed line needs Python >=3.11.
-filelock>=4.2.1
+filelock>=4.3.0
 tornado>=6.6
 dnspython>=2.9.0
 

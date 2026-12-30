@@ -241,3 +241,43 @@ async def test_audio_transcribed_in_session_language(monkeypatch):
 
     await m._handle_audio_inner("s1", base64.b64encode(b"x" * 2000).decode())
     assert captured.get("language") == "fr"
+
+
+@pytest.mark.parametrize("gone", [True, False])
+async def test_a_client_leaving_mid_reply_is_not_logged_as_an_error(caplog, gone):
+    """Closing the chat while a sentence is being sent is ordinary; a send that breaks is not."""
+    from fastapi import WebSocketDisconnect
+
+    class Socket:
+        async def send_json(self, message):
+            raise WebSocketDisconnect(1006) if gone else ValueError("not serialisable")
+
+    mgr = ConnectionManager()
+    mgr.active_connections["s"] = Socket()
+    with caplog.at_level("INFO", logger="app.websocket"):
+        await mgr.send_message("s", {"type": "token"})
+    assert "s" not in mgr.active_connections
+    assert any(r.levelname == "ERROR" for r in caplog.records) is not gone
+
+
+async def test_senders_queued_behind_a_departed_client_stay_quiet(caplog):
+    """Several stages of a turn send at once; only the first finds out the hard way."""
+    from fastapi import WebSocketDisconnect
+
+    class Socket:
+        calls = 0
+
+        async def send_json(self, message):
+            self.calls += 1
+            await asyncio.sleep(0)
+            if self.calls == 1:
+                raise WebSocketDisconnect(1006)
+            raise RuntimeError('Cannot call "send" once a close message has been sent.')
+
+    mgr, ws = ConnectionManager(), Socket()
+    mgr.active_connections["s"] = ws
+    mgr._send_locks["s"] = asyncio.Lock()
+    with caplog.at_level("INFO", logger="app.websocket"):
+        await asyncio.gather(*(mgr.send_message("s", {"type": "token"}) for _ in range(3)))
+    assert ws.calls == 1
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]

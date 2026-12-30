@@ -54,7 +54,7 @@ import {
   Activity,
   Brain,
   AudioWaveform,
-  History,
+  History, LogOut,
   Settings,
 } from 'lucide-react'
 
@@ -208,15 +208,18 @@ export default function Home() {
 
       {/* ── Navigation ── */}
       <nav className="fixed top-0 left-0 right-0 z-50 h-16">
-        <div className="h-full mx-auto max-w-7xl px-6 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="h-full mx-auto max-w-7xl px-3 sm:px-6 flex items-center justify-between gap-2">
+          <div className="flex shrink-0 items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-md bg-ink">
               <Sparkles size={16} className="text-white" aria-hidden="true" />
             </div>
-            <span className="font-bold text-lg text-gray-900">AvatarAI</span>
+            <span className="hidden font-bold text-lg text-gray-900 md:inline">AvatarAI</span>
           </div>
 
-          <div className="flex items-center gap-1 overflow-x-auto rounded-lg border border-gray-200 bg-white p-1 shadow-xs">
+          {/* On a phone the bar drops to icons so that all six fit: when it
+              scrolled, History and Settings were off its edge with no sign
+              they existed. */}
+          <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto sm:gap-1 rounded-lg border border-gray-200 bg-white p-1 shadow-xs">
             {navItems.map(({ id, icon: Icon, label, disabled }) => (
               <button
                 key={id}
@@ -224,32 +227,35 @@ export default function Home() {
                 disabled={disabled || undefined}
                 aria-current={view === id ? 'page' : undefined}
                 aria-label={label}
-                className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors duration-150
+                className={`flex shrink-0 items-center gap-1.5 rounded-md px-2 py-2 sm:px-3 sm:py-1.5 text-sm font-medium transition-colors duration-150
  ${view === id
  ? 'bg-gray-100 text-gray-900'
  : 'text-gray-500 hover:bg-gray-50 hover:text-gray-900 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent'
  }`}
               >
                 <Icon size={14} aria-hidden="true" />
-                <span className="hidden sm:inline">{label}</span>
+                <span className="hidden lg:inline">{label}</span>
               </button>
             ))}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-3">
             {/* The badge reports the chat socket, so it only means something
                 while the chat is open — elsewhere it read "Disconnected" in
                 red on a perfectly healthy app. */}
-            {view === 'chat' && <ConnectionStatus />}
+            {/* Hidden on a phone, where the chat's own status is right below. */}
+            {view === 'chat' && <div className="hidden sm:block"><ConnectionStatus /></div>}
             {user && (
               <div className="flex items-center gap-2">
-                <span className="text-xs text-gray-500 hidden sm:block">{user.username}</span>
+                <span className="text-xs text-gray-500 hidden xl:block">{user.username}</span>
                 <button
                   onClick={signOut}
                   className="rounded-md px-2 py-1 text-xs text-gray-500 transition-colors hover:bg-error-50 hover:text-error-700"
                   title="Sign out"
+                  aria-label="Sign out"
                 >
-                  Sign out
+                  <LogOut size={16} className="sm:hidden" aria-hidden="true" />
+                  <span className="hidden whitespace-nowrap sm:inline">Sign out</span>
                 </button>
               </div>
             )}

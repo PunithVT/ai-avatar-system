@@ -14,7 +14,7 @@ from app.config import settings
 from app.database import get_db
 from app.models import Avatar, User
 from app.schemas import AvatarMetadataUpdate, AvatarRename, AvatarResponse
-from app.services.avatar_processor import avatar_processor
+from app.services.avatar_processor import InvalidImageError, avatar_processor
 from app.services.storage import storage_service
 from app.uploads import read_capped
 
@@ -44,7 +44,7 @@ def _validate_extension(filename: Optional[str]) -> str:
 
     Content-Type is client-supplied and trivially spoofed, so it is only a
     first filter; the authoritative check is that PIL can actually decode
-    the bytes (see the UnidentifiedImageError branch below).
+    the bytes (see InvalidImageError).
     """
     allowed = {e.lower().lstrip(".") for e in settings.ALLOWED_EXTENSIONS}
     suffix = Path(filename or "avatar.jpg").suffix.lower()
@@ -103,15 +103,11 @@ async def upload_avatar(
 
     except HTTPException:
         raise
+    except InvalidImageError as e:
+        # Client sent something that isn't an acceptable image — their fault,
+        # not ours.
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        from PIL import UnidentifiedImageError
-
-        if isinstance(e, UnidentifiedImageError):
-            # Client sent something that isn't a decodable image — their
-            # fault, not ours.
-            raise HTTPException(
-                status_code=400, detail="File is not a valid image (JPG, PNG, WEBP)"
-            )
         logger.error(f"Avatar processing error: {e}")
         raise HTTPException(status_code=500, detail="Failed to process avatar")
     finally:

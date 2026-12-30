@@ -1016,16 +1016,23 @@ async def test_listening_stopping_while_the_final_text_is_decoding_withdraws_the
     detector = await mic.on()
     await detector.on_speech_start()
     session = m._mics["s1"].stream_stt
-    await _hear(m, detector, _words(1, 2))
+    # The first word is decoded before the second arrives, so its running
+    # transcript goes out. That is right: the speaker is still being heard.
+    await _hear(m, detector, _words(1))
+    await _idle(session)
+    await _hear(m, detector, _words(2))
     streaming.fake.gate.clear()
     await detector.on_speech_end(_words(1, 2))
     await asyncio.sleep(0.02)
 
+    heard_before = len(_of(rig, "transcription"))
     await m.handle_mic("s1", False)
     streaming.fake.gate.set()
     await mic.turn()
     assert session._discarded
-    assert not _of(rig, "transcription") and rig.llm_calls == [] and mic.stt_calls == []
+    assert len(_of(rig, "transcription")) == heard_before, "nothing after the stop"
+    assert all(t.get("final") is False for t in _of(rig, "transcription"))
+    assert rig.llm_calls == [] and mic.stt_calls == []
     assert _of(rig, "user_speech")[-1] == STOPPED_IGNORED
 
 

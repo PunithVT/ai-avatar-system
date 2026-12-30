@@ -125,6 +125,9 @@ export default function RootLayout({
           </ErrorBoundary>
           <Toaster
             position="top-right"
+            // Below the fixed 64px header: on a phone a toast covered the
+            // navigation and swallowed taps until it went away.
+            containerStyle={{ top: 72 }}
             toastOptions={{
               // A card, like every other floating surface in the system.
               className: 'border border-gray-200 !rounded-lg !bg-white !text-sm !text-gray-900 !shadow-lg',
