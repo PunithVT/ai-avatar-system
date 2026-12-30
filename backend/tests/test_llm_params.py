@@ -162,3 +162,108 @@ async def test_a_normal_stream_yields_its_text(monkeypatch):
     out = [t async for t in svc.stream_response(_MSGS, "Be brief.")]
     assert out == ["Hel", "lo"]
     assert "temperature" not in seen and seen["output_config"] == {"effort": "low"}
+
+
+# ── the OpenAI-compatible path ───────────────────────────────────────────
+class _FakeCompletions:
+    """Records each request; answers "ok", streamed or not."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def create(self, **kw):
+        self.requests.append(kw)
+
+        class Part:
+            content = "ok"
+
+        class Choice:
+            message = delta = Part
+
+        class Reply:
+            choices = [Choice]
+
+        if not kw.get("stream"):
+            return Reply
+
+        async def gen():
+            yield Reply
+
+        return gen()
+
+
+async def _openai_requests(monkeypatch, model, base_url=None, effort="", provider="openai"):
+    """What generate_response and stream_response each send."""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(llm_module.settings, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(llm_module.settings, "LLM_MODEL", model)
+    monkeypatch.setattr(llm_module.settings, "LLM_REASONING_EFFORT", effort)
+    monkeypatch.setattr(llm_module.settings, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(llm_module.settings, "OPENAI_BASE_URL", base_url)
+    svc = LLMService()
+    fake = _FakeCompletions()
+    monkeypatch.setattr(svc.client.chat.completions, "create", fake.create)
+    assert await svc.generate_response(_MSGS, "sys") == "ok"
+    assert [t async for t in svc.stream_response(_MSGS, "sys")] == ["ok"]
+    whole, streamed = fake.requests
+    assert streamed.pop("stream") is True
+    assert streamed == whole, "both paths must send the same parameters"
+    assert whole.pop("messages") == [{"role": "system", "content": "sys"}] + _MSGS
+    assert whole.pop("model") == model
+    return whole
+
+
+@pytest.mark.parametrize("model", ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.1"])
+async def test_openai_reasoning_models_get_the_parameters_they_accept(monkeypatch, model):
+    sent = await _openai_requests(monkeypatch, model)
+    assert sent == {
+        "max_completion_tokens": llm_module.settings.LLM_MAX_TOKENS,
+        "extra_body": {"reasoning_effort": "low"},
+    }
+
+
+async def test_a_configured_reasoning_effort_wins(monkeypatch):
+    sent = await _openai_requests(monkeypatch, "gpt-5", effort="high")
+    assert sent["extra_body"] == {"reasoning_effort": "high"}
+
+
+async def test_the_gpt_5_chat_variants_are_not_sent_an_effort(monkeypatch):
+    sent = await _openai_requests(monkeypatch, "gpt-5-chat-latest")
+    assert sent == {"max_completion_tokens": llm_module.settings.LLM_MAX_TOKENS}
+
+
+@pytest.mark.parametrize(
+    "model, base_url, provider",
+    [
+        ("gpt-4o", None, "openai"),
+        ("gpt-4o-mini", None, "openai"),
+        # Someone else's server, whatever its model is called.
+        ("gpt-5", "http://localhost:8080/v1", "openai"),
+        ("llama3.2", None, "ollama"),
+        ("o1-clone", None, "ollama"),
+    ],
+)
+async def test_everything_else_is_sent_what_it_always_was(monkeypatch, model, base_url, provider):
+    sent = await _openai_requests(monkeypatch, model, base_url, provider=provider)
+    assert sent == {
+        "temperature": llm_module.settings.LLM_TEMPERATURE,
+        "max_tokens": llm_module.settings.LLM_MAX_TOKENS,
+    }
+
+
+# ── connection reuse ─────────────────────────────────────────────────────
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "ollama"])
+def test_an_idle_connection_outlives_the_pause_between_turns(monkeypatch, provider):
+    """
+    The SDKs' 5 s default meant a new TLS handshake before most replies. The
+    pool sizes are pinned too: leaving them out of httpx.Limits unbounds them.
+    """
+    monkeypatch.setattr(llm_module.settings, "LLM_PROVIDER", provider)
+    monkeypatch.setattr(llm_module.settings, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(llm_module.settings, "OPENAI_API_KEY", "test-key")
+    client = LLMService().client._client
+    pool = client._transport._pool
+    assert pool._keepalive_expiry == 120
+    assert pool._max_connections == 1000 and pool._max_keepalive_connections == 100
+    # The rest of the SDK's own client is kept: a long read timeout, for one.
+    assert client.timeout.read == 600 and client.follow_redirects

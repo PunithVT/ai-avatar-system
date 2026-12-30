@@ -27,6 +27,7 @@ import re
 from typing import AsyncGenerator, Dict, List, Optional
 
 import anthropic
+import httpx
 import openai
 
 from app.config import settings
@@ -37,6 +38,30 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful AI assistant in a real-time avatar conversation system. "
     "Keep replies concise and conversational so they can be spoken aloud."
 )
+
+# Added to every live turn's prompt, after the persona (or the default above):
+# see _compose_system_prompt in websocket.py. Not part of the default, because
+# a custom persona replaces that and its replies are spoken all the same.
+SPOKEN_OUTPUT_RULES = (
+    "Your reply is converted to speech and read aloud. Write only what should be said: "
+    "short, plain sentences, a few of them at most unless asked for more. No markdown, "
+    "lists, headings, tables, web addresses, code or emoji; if one of those is asked for, "
+    "describe it in words. Unless told otherwise above, reply in the language the user is "
+    "speaking, not the language of these instructions."
+)
+
+# The SDKs drop an idle connection after 5 s. In a conversation the user is
+# usually listening and thinking for longer than that, so nearly every turn
+# paid for a new TCP and TLS handshake before its first word. Two minutes is
+# still well inside what proxies and NATs keep open; if one has closed the
+# connection anyway, the SDK's own retry covers it. The other two numbers are
+# the SDKs' defaults: leaving them out would make them unlimited.
+_HTTP_LIMITS = httpx.Limits(
+    max_connections=1000, max_keepalive_connections=100, keepalive_expiry=120
+)
+
+# OpenAI models that reason before answering, by name (fine-tunes included).
+_OPENAI_REASONING_RE = re.compile(r"^(?:ft:)?(?:o\d|gpt-5)")
 
 # Thinking budget for the models that still take one (see _is_legacy_claude).
 # Current models size their own thinking and are steered with `effort`.
@@ -141,7 +166,10 @@ class LLMService:
         self.reasoning_effort = settings.LLM_REASONING_EFFORT or None
 
         if self.provider == "anthropic":
-            self.client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+            self.client = anthropic.AsyncAnthropic(
+                api_key=settings.ANTHROPIC_API_KEY,
+                http_client=anthropic.DefaultAsyncHttpxClient(limits=_HTTP_LIMITS),
+            )
         elif self.provider == "ollama":
             # Ollama (and vLLM / LM Studio / OpenRouter) speak the OpenAI
             # wire protocol — reuse the OpenAI client against their base URL.
@@ -151,6 +179,7 @@ class LLMService:
             self.client = openai.AsyncOpenAI(
                 api_key=settings.OPENAI_API_KEY or "ollama",
                 base_url=base_url,
+                http_client=openai.DefaultAsyncHttpxClient(limits=_HTTP_LIMITS),
             )
             self.provider = "openai"  # downstream code paths are identical
             logger.info(f"LLM provider 'ollama' → OpenAI-compatible client at {base_url}")
@@ -158,6 +187,7 @@ class LLMService:
             self.client = openai.AsyncOpenAI(
                 api_key=settings.OPENAI_API_KEY,
                 base_url=settings.OPENAI_BASE_URL,  # None → api.openai.com
+                http_client=openai.DefaultAsyncHttpxClient(limits=_HTTP_LIMITS),
             )
         else:
             # Fail here rather than leaving `self.client` unset. Without this a
@@ -168,6 +198,13 @@ class LLMService:
                 f"Unsupported LLM_PROVIDER {self.provider!r}. "
                 f"Expected one of: anthropic, openai, ollama."
             )
+
+        # Which request parameters the server takes depends on whose it is; see
+        # _openai_kwargs. Read off the client because the SDK also takes its
+        # address from the environment.
+        self._openai_official = (
+            self.provider == "openai" and self.client.base_url.host == "api.openai.com"
+        )
 
     # ── non-streaming ────────────────────────────────────────────────────────
 
@@ -250,33 +287,53 @@ class LLMService:
             kwargs["thinking"] = {"type": "adaptive"}
         return kwargs
 
-    def _openai_extra(self) -> dict:
-        """Extra request params for the OpenAI-compatible path.
+    def _openai_kwargs(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str],
+    ) -> dict:
+        """
+        Request parameters for the OpenAI-compatible path.
 
-        `reasoning_effort` is forwarded via `extra_body` (not a named kwarg) so
-        it lands in the raw request body regardless of SDK version and is a
+        OpenAI's own reasoning models reject `max_tokens` and any
+        `temperature` with a 400, i.e. every turn fails. Other servers
+        (Ollama, vLLM, OpenRouter, ...) may not know the newer name, so they
+        and OpenAI's other models are sent what they always were.
+
+        `reasoning_effort` goes via `extra_body` (not a named kwarg) so it
+        lands in the raw request body regardless of SDK version and is a
         no-op for servers that ignore it. Needed for Ollama cloud thinking
         models — see LLM_REASONING_EFFORT.
         """
-        if self.reasoning_effort:
-            return {"extra_body": {"reasoning_effort": self.reasoning_effort}}
-        return {}
+        if system_prompt:
+            messages = [{"role": "system", "content": system_prompt}] + messages
+        kwargs: dict = {"model": self.model, "messages": messages}
+        effort = self.reasoning_effort
+
+        if self._openai_official and _OPENAI_REASONING_RE.match(self.model or ""):
+            # Counts the hidden reasoning too, which at the default effort can
+            # use all of it up before a word of the answer — and is silence
+            # for the listener either way. So: low, unless configured. The
+            # "-chat" variants do not take that setting.
+            kwargs["max_completion_tokens"] = self.max_tokens
+            if not effort and "-chat" not in self.model:
+                effort = "low"
+        else:
+            kwargs["temperature"] = self.temperature
+            kwargs["max_tokens"] = self.max_tokens
+
+        if effort:
+            kwargs["extra_body"] = {"reasoning_effort": effort}
+        return kwargs
 
     async def _generate_openai(
         self,
         messages: List[Dict[str, str]],
         system_prompt: Optional[str] = None,
     ) -> str:
-        if system_prompt:
-            messages = [{"role": "system", "content": system_prompt}] + messages
-
         try:
             response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                **self._openai_extra(),
+                **self._openai_kwargs(messages, system_prompt)
             )
         except Exception as e:
             mapped = _map_openai_exception(e)
@@ -337,17 +394,9 @@ class LLMService:
         messages: List[Dict[str, str]],
         system_prompt: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
-        if system_prompt:
-            messages = [{"role": "system", "content": system_prompt}] + messages
-
         try:
             stream = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
-                stream=True,
-                **self._openai_extra(),
+                stream=True, **self._openai_kwargs(messages, system_prompt)
             )
             async for chunk in stream:
                 # OpenAI sends a final usage-only chunk with an empty

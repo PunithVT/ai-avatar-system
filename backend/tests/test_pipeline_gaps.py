@@ -42,6 +42,7 @@ def _svc() -> LLMService:
     svc.temperature = 0.7
     svc.max_tokens = 128
     svc.reasoning_effort = None
+    svc._openai_official = False
     return svc
 
 
