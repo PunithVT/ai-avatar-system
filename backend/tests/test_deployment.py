@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -290,7 +291,7 @@ def _alive(pid: int) -> bool:
     status = Path(f"/proc/{pid}/stat")
     try:
         return status.read_text().rsplit(")", 1)[1].split()[0] != "Z"
-    except FileNotFoundError:
+    except OSError:  # it went away between the two looks
         return False
 
 
@@ -305,12 +306,27 @@ def test_start_dev_stops_at_a_failed_migration(sandbox, project):
 
 def test_start_dev_fails_and_cleans_up_when_the_backend_never_answers(sandbox, project):
     _dev_stubs(sandbox, project, migrate=0, curl=7)
+    # With `sleep` stubbed, the script could give up before the servers have
+    # even recorded their pids: hold the first health check until they have.
+    pids_file = sandbox.bin / "pids"
+    sandbox.stub(
+        "curl",
+        f"for _ in $(seq 200); do\n"
+        f'  [ "$(wc -l < "{pids_file}" 2>/dev/null)" = 3 ] && break\n'
+        f"  {shutil.which('sleep')} 0.05\n"
+        f"done\n"
+        f"exit 7",
+    )
     result = sandbox.run("bash", project / "start.sh", "--dev", cwd=project)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "did not become healthy" in result.stderr
     assert "Dev server running!" not in result.stdout
-    pids = [int(p) for p in (sandbox.bin / "pids").read_text().split()]
+    pids = [int(p) for p in pids_file.read_text().split()]
     assert len(pids) == 3
+    # Signals are delivered asynchronously.
+    deadline = time.monotonic() + 10
+    while any(_alive(p) for p in pids) and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert not [p for p in pids if _alive(p)]
 
 
