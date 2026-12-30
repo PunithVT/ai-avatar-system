@@ -107,18 +107,24 @@ export function usePushToTalk({ onBlob, levelRef }: Options) {
     setIsRecording(false)
   }, [])
 
-  useEffect(() => {
-    return () => {
-      generation.current += 1
-      const s = session.current
-      if (s) {
-        // Leaving, not finishing a thought: throw the audio away.
-        s.discard = true
-        if (s.recorder.state === 'recording') s.recorder.stop()
-        teardown()
-      }
+  /**
+   * End a recording and throw the audio away. Also calls off one that is
+   * still waiting for microphone permission, which would otherwise start as
+   * soon as it was granted.
+   */
+  const discard = useCallback(() => {
+    generation.current += 1
+    const s = session.current
+    if (s) {
+      s.discard = true
+      if (s.recorder.state === 'recording') s.recorder.stop()
+      teardown()
     }
+    setIsRecording(false)
   }, [teardown])
 
-  return { isRecording, start, stop }
+  // Leaving, not finishing a thought.
+  useEffect(() => discard, [discard])
+
+  return { isRecording, start, stop, discard }
 }

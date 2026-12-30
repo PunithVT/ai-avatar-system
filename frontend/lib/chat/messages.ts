@@ -73,6 +73,34 @@ export function fromServer(messages: ChatMessage[]): Message[] {
   }))
 }
 
+/** The same message, as far as its role and text can tell. */
+function sameMessage(local: Message, row: { role: string; content: string }): boolean {
+  return local.role === row.role && local.content.trim() === row.content.trim()
+}
+
+/**
+ * The full history of a resumed conversation, put in front of whatever has
+ * been said in this tab since. Normally that is nothing — sending waits for
+ * the history — but once a load has failed the user may talk before retrying.
+ *
+ * The server's rows are the transcript; only local messages it cannot have
+ * yet are kept. Matching runs from the newest end, because repeated text
+ * ("ok") would otherwise pair a new message with an old one. A local message
+ * paired with the LAST row means that whatever follows it locally is not
+ * stored yet. Paired with an earlier row, the server is already past it and
+ * its version of what follows wins. Call this between turns only: during one
+ * the user's own message may not be stored yet either.
+ */
+export function mergeHistory(rows: ChatMessage[], local: Message[]): Message[] {
+  const history = fromServer(rows)
+  for (let i = local.length - 1; i >= 0; i--) {
+    const at = history.findLastIndex((row) => sameMessage(local[i], row))
+    if (at === -1) continue
+    return at === history.length - 1 ? [...history, ...local.slice(i + 1)] : history
+  }
+  return [...history, ...local]
+}
+
 /**
  * Give live messages their database ids once the server has stored them.
  *
@@ -92,8 +120,7 @@ export function reconcilePersisted(local: Message[], server: ChatMessage[]): Mes
 
   const next = local.map((m) => {
     if (m.persisted) return m
-    const wanted = m.content.trim()
-    const idx = available.findIndex((s) => s.role === m.role && s.content.trim() === wanted)
+    const idx = available.findIndex((s) => sameMessage(m, s))
     if (idx === -1) return m
     const [match] = available.splice(idx, 1)
     changed = true

@@ -1,5 +1,5 @@
 import logging
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -55,17 +55,28 @@ async def _attach_live_counts(conversations: list[Conversation], db: AsyncSessio
 async def list_conversations(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
+    session_id: Optional[List[str]] = Query(None, max_length=200),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_current_user),
 ):
-    """List conversations for the current user (joined via session)."""
+    """
+    List conversations for the current user (joined via session).
+
+    `session_id` (repeatable) keeps those of the given sessions. The two lists
+    are not in the same order, so paging both side by side would leave some
+    sessions on a page without their title.
+    """
     try:
         uid = current_user.id
-        result = await db.execute(
+        query = (
             select(Conversation)
             .join(Session, Conversation.session_id == Session.id)
             .where(Session.user_id == uid)
-            .order_by(Conversation.created_at.desc())
+        )
+        if session_id:
+            query = query.where(Conversation.session_id.in_(session_id))
+        result = await db.execute(
+            query.order_by(Conversation.created_at.desc(), Conversation.id.desc())
             .offset(skip)
             .limit(limit)
         )

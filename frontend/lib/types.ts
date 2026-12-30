@@ -31,6 +31,15 @@ export interface SessionSummary {
   ended_at?: string | null
 }
 
+export interface ConversationSummary {
+  id: string
+  session_id: string
+  title: string | null
+  summary?: string | null
+  message_count: number
+  created_at: string
+}
+
 // Discriminated union — each WS event has a well-typed payload so the handler
 // can rely on field presence without optional-chaining everywhere.
 export type WsMessage =

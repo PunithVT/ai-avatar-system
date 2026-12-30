@@ -1,6 +1,6 @@
 import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios'
 import { useStore } from '@/store/useStore'
-import type { ChatMessage } from '@/lib/types'
+import type { ChatMessage, ConversationSummary, SessionSummary } from '@/lib/types'
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
 
@@ -60,14 +60,20 @@ apiClient.interceptors.response.use(
   (response) => response,
   (error: AxiosError) => {
     // A 401 on a request that carried our token means the token is no longer
-    // good (expired after 24 h, or a guest account that was reaped). Clear it
+    // good (expired, revoked, or a guest account that was reaped). Clear it
     // from the STORE: that is what the UI renders from, so the sign-in gate
     // appears. Removing only the localStorage entry, as this used to, left
     // the stale token in memory — the app kept showing empty lists and
     // "Failed…" toasts, and the next store write persisted the token back.
     //
-    // A 401 without a token is just a failed login and changes nothing.
-    if (error.response?.status === 401 && error.config?.headers?.Authorization) {
+    // A 401 without a token is just a failed login and changes nothing. Nor
+    // does one for a token that has been replaced since the request left: a
+    // password change revokes the old one while requests may be in flight.
+    if (
+      error.response?.status === 401
+      && error.config?.headers?.Authorization
+      && error.config.headers.Authorization === `Bearer ${readToken()}`
+    ) {
       useStore.getState().clearAuth()
     }
     return Promise.reject(error)
@@ -104,6 +110,12 @@ export const api = {
     return response.data
   },
 
+  /** Renew a guest's token and cookie. Guests only: 403 for anyone else. */
+  refreshGuest: async () => {
+    const response = await apiClient.post('/api/v1/users/refresh')
+    return response.data
+  },
+
   logout: async () => {
     // Clears the server-set httpOnly cookie. Best-effort — ignore failures.
     try {
@@ -130,7 +142,10 @@ export const api = {
 
   /**
    * `current_password` is required by the server whenever a registered user
-   * changes their password (403 "Current password is incorrect" otherwise).
+   * changes their password or email (403 "Current password is incorrect"
+   * otherwise). A password change revokes every token issued before it; the
+   * response then carries an `access_token` to go on with — see
+   * `authAfterUpdate`.
    * Guests are exempt: setting an email and password is how a guest account
    * becomes a real one, and the response then carries `is_guest: false`.
    */
@@ -192,8 +207,17 @@ export const api = {
     return response.data
   },
 
-  getSessions: async () => {
-    const response = await apiClient.get('/api/v1/sessions/')
+  /**
+   * One page of the user's conversations, newest first, leaving out sessions
+   * nothing was said in — one is created each time a chat is opened. `search`
+   * is matched on the server, so it reaches pages that are not loaded.
+   */
+  getSessions: async (
+    { skip = 0, limit, search = '' }: { skip?: number; limit: number; search?: string },
+  ): Promise<SessionSummary[]> => {
+    const response = await apiClient.get('/api/v1/sessions/', {
+      params: { skip, limit, include_empty: false, q: search.trim() || undefined },
+    })
     return response.data
   },
 
@@ -282,8 +306,14 @@ export const api = {
   },
 
   // Conversations
-  listConversations: async () => {
-    const response = await apiClient.get('/api/v1/conversations/')
+  /** Titles and summaries of the given sessions, newest first. */
+  listConversations: async (sessionIds: string[]): Promise<ConversationSummary[]> => {
+    if (sessionIds.length === 0) return []
+    const response = await apiClient.get('/api/v1/conversations/', {
+      params: { session_id: sessionIds, limit: 200 },
+      // `session_id=a&session_id=b`, not axios's default `session_id[]=a`.
+      paramsSerializer: { indexes: null },
+    })
     return response.data
   },
 

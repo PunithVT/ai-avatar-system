@@ -1,7 +1,9 @@
 'use client'
 
-import { memo, useEffect, useRef, useState } from 'react'
-import { Check, Clock, Copy, Pencil, Sparkles, Trash2 } from 'lucide-react'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
+import { Check, Clock, CloudOff, Copy, Loader2, Pencil, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
+import { isImeKey } from '@/lib/ime'
+import { isNearEnd, mustFollow } from '@/lib/chat/follow'
 import { EMOTION_CONFIG, type Message } from '@/lib/chat/messages'
 
 function Disc({ role }: { role: Message['role'] }) {
@@ -61,6 +63,7 @@ const MessageBubble = memo(function MessageBubble({ message, onCopy, onSaveEdit,
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKey(e)) return
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   save()
@@ -152,8 +155,65 @@ function TypingIndicator() {
   )
 }
 
+/** Whether a resumed conversation's earlier messages are here yet. */
+export type HistoryState = 'loading' | 'ready' | 'error'
+
+function RetryButton({ onRetry, disabled }: { onRetry?: () => void; disabled?: boolean }) {
+  return (
+    <button onClick={onRetry} disabled={disabled} className="btn-secondary px-3 py-1.5 text-xs">
+      <RefreshCw size={12} aria-hidden="true" />
+      Retry
+    </button>
+  )
+}
+
+/** What stands in for the messages while there are none to show. */
+function EmptyTranscript({ history, onRetry, retryDisabled }: {
+  history: HistoryState
+  onRetry?: () => void
+  retryDisabled?: boolean
+}) {
+  if (history === 'loading') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 py-6 text-center">
+        <Loader2 size={24} className="animate-spin text-primary-600" aria-hidden="true" />
+        <p className="text-sm text-gray-500">Loading conversation…</p>
+      </div>
+    )
+  }
+  if (history === 'error') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 py-6 text-center" role="alert">
+        <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-error-600/20 bg-error-50">
+          <CloudOff size={28} className="text-error-600" aria-hidden="true" />
+        </div>
+        <div>
+          <p className="mb-1 font-medium text-gray-900">Couldn&apos;t load this conversation</p>
+          <p className="text-sm text-gray-500">Your earlier messages are still saved.</p>
+        </div>
+        <RetryButton onRetry={onRetry} disabled={retryDisabled} />
+      </div>
+    )
+  }
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-4 py-6 text-center">
+      <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-gray-200 bg-gray-50">
+        <Sparkles size={28} className="text-gray-400" aria-hidden="true" />
+      </div>
+      <div>
+        <p className="mb-1 font-medium text-gray-900">Start the conversation</p>
+        <p className="text-sm text-gray-500">Type a message or press the mic button</p>
+      </div>
+    </div>
+  )
+}
+
 interface Props {
   messages: Message[]
+  history?: HistoryState
+  onRetryHistory?: () => void
+  /** A turn is under way; loading the history has to wait for it. */
+  retryDisabled?: boolean
   /** Tokens of the reply being generated, shown as a live bubble. */
   streamingContent: string
   isTyping: boolean
@@ -168,29 +228,44 @@ interface Props {
 }
 
 export function MessageList({
-  messages, streamingContent, isTyping, pendingUserText, onCopy, onSaveEdit, onDelete,
+  messages, history = 'ready', onRetryHistory, retryDisabled,
+  streamingContent, isTyping, pendingUserText, onCopy, onSaveEdit, onDelete,
 }: Props) {
-  const endRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  // Whether the reader is at the end. Kept from the scroll event, because by
+  // the time new content can be reacted to it has already moved the end away.
+  const atEndRef = useRef(true)
+  const previousRef = useRef<Message[]>([])
 
-  // Follow the conversation, including while a reply streams in. Smooth
-  // scrolling is for discrete events only: issuing one per token queues
-  // overlapping animations and the view judders.
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: streamingContent ? 'auto' : 'smooth', block: 'end' })
+  // Follow the conversation, including while a reply streams in — but only
+  // for a reader who is at the end, and by scrolling the list alone.
+  // scrollIntoView moves the page too, which on a phone pushed the avatar
+  // under the navigation bar with every token. Instant, not smooth: a smooth
+  // scroll per token queues overlapping animations, and reports positions
+  // short of the end while it runs.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (mustFollow(previousRef.current, messages)) atEndRef.current = true
+    previousRef.current = messages
+    if (list && atEndRef.current) list.scrollTop = list.scrollHeight
   }, [messages, isTyping, streamingContent, pendingUserText])
 
+  const isEmpty = messages.length === 0 && !streamingContent && !isTyping && !pendingUserText
+
   return (
-    <div className="messages-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4">
-      {messages.length === 0 && !streamingContent && !isTyping && !pendingUserText ? (
-        <div className="flex h-full flex-col items-center justify-center gap-4 py-12 text-center">
-          <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-gray-200 bg-gray-50">
-            <Sparkles size={28} className="text-gray-400" aria-hidden="true" />
-          </div>
-          <div>
-            <p className="mb-1 font-medium text-gray-900">Start the conversation</p>
-            <p className="text-sm text-gray-500">Type a message or press the mic button</p>
-          </div>
+    <div
+      ref={listRef}
+      onScroll={(e) => { atEndRef.current = isNearEnd(e.currentTarget) }}
+      className="messages-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4"
+    >
+      {!isEmpty && history === 'error' && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-error-600/20 bg-error-50 px-3 py-2" role="alert">
+          <p className="text-xs text-error-700">Earlier messages couldn&apos;t be loaded.</p>
+          <RetryButton onRetry={onRetryHistory} disabled={retryDisabled} />
         </div>
+      )}
+      {isEmpty ? (
+        <EmptyTranscript history={history} onRetry={onRetryHistory} retryDisabled={retryDisabled} />
       ) : (
         messages.map((message) => (
           <MessageBubble
@@ -229,7 +304,6 @@ export function MessageList({
         </div>
       )}
       {isTyping && <TypingIndicator />}
-      <div ref={endRef} />
     </div>
   )
 }

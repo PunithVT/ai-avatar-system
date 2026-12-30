@@ -9,6 +9,7 @@ import { ConnectionStatus } from '@/components/ui/ConnectionStatus'
 import { AuthModal } from '@/components/AuthModal'
 import { api } from '@/lib/api'
 import { toast } from 'react-hot-toast'
+import { keepGuestTokenFresh } from '@/lib/guestSession'
 import { useStore } from '@/store/useStore'
 import type { Avatar } from '@/lib/types'
 
@@ -135,6 +136,10 @@ export default function Home() {
       queryClient.clear()
     }
   }, [identity, queryClient])
+
+  // For a guest the token is the account, so it must not run out in use.
+  const guestId = token && user?.is_guest ? user.id : null
+  useEffect(() => (guestId ? keepGuestTokenFresh() : undefined), [guestId])
 
   // Shared with the avatar list's query (same key), so this costs nothing
   // extra; it tells the voice studio which voice the selected avatar has.

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   MAX_WS_RECONNECT_ATTEMPTS, SessionSocket, WS_AT_CAPACITY_CODE, WS_AUTH_REJECT_CODE,
-  WS_ESTABLISHED_FALLBACK_MS, WS_GONE_CODE, WS_SUPERSEDED_CODE, type SessionSocketCallbacks,
+  WS_DEACTIVATED_CODE,  WS_ESTABLISHED_FALLBACK_MS, WS_GONE_CODE, WS_SUPERSEDED_CODE, type SessionSocketCallbacks,
 } from '@/lib/chat/sessionSocket'
 
 /** Stand-in for the browser WebSocket: records itself and lets a test fire events. */
@@ -78,6 +78,17 @@ afterEach(() => {
 })
 
 describe('SessionSocket', () => {
+  it('gives up on a deactivated account without treating it as a bad token', () => {
+    const { socket, callbacks, latest } = setup()
+    socket.connect('s1')
+    latest().refuse(WS_DEACTIVATED_CODE)
+    vi.advanceTimersByTime(120_000)
+    expect(WS_DEACTIVATED_CODE).toBe(4403)
+    expect(FakeSocket.instances).toHaveLength(1)
+    // 'auth' would go on to sign the user out.
+    expect(callbacks.onStalled.mock.calls).toEqual([['deactivated']])
+  })
+
   it('is connected once the server speaks, not merely once the socket opens', () => {
     const { socket, callbacks, latest } = setup()
     socket.connect('s1')
