@@ -18,6 +18,7 @@ import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
+from app.media_safety import RecordingTooLong, UndecodableRecording
 from app.services.animator import avatar_animator
 from app.services.llm import (
     LLMAuthError,
@@ -2046,6 +2047,10 @@ class ConnectionManager:
         try:
             if lock is not None:
                 async with lock:
+                    # Another sender may have found the client gone while this
+                    # one waited its turn.
+                    if self.active_connections.get(session_id) is not ws:
+                        return
                     await ws.send_json(message)
             else:
                 await ws.send_json(message)
@@ -2223,6 +2228,15 @@ class ConnectionManager:
 
         except asyncio.CancelledError:
             raise  # propagate barge-in cancellation cleanly
+        except RecordingTooLong:
+            await self.send_message(
+                session_id, {"type": "error", "message": "That recording is too long"}
+            )
+        except UndecodableRecording as e:
+            logger.warning(f"Voice message not decodable [{session_id}]: {e}")
+            await self.send_message(
+                session_id, {"type": "error", "message": "Could not read that recording"}
+            )
         except LLMError as e:
             logger.error(f"Audio turn LLM error [{session_id}]: {type(e).__name__}: {e}")
             await self.send_message(session_id, {"type": "error", "message": _llm_error_message(e)})

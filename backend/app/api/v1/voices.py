@@ -8,11 +8,8 @@ someone else's voices.
 """
 
 import asyncio
-import io
 import json
 import logging
-import subprocess
-import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +22,7 @@ from sqlalchemy import update
 
 from app.api.v1.users import require_current_user
 from app.config import settings
-from app.media_safety import RECORDING_INPUT_ARGS
+from app.media_safety import RecordingTooLong, UndecodableRecording, decode_recording
 from app.models import User
 from app.uploads import read_capped
 
@@ -46,6 +43,8 @@ _index_lock = asyncio.Lock()
 # and creates a DoS vector for large uploads.
 MIN_DURATION_SECS = 10
 MAX_DURATION_SECS = 60
+# Mono at Chatterbox's own rate for reference audio.
+REFERENCE_RATE = 24000
 # Chatterbox Multilingual supports 23 languages — keep this in sync with
 # https://www.resemble.ai/introducing-chatterbox-multilingual-open-source-tts-for-23-languages/
 _ALLOWED_LANGUAGES = {
@@ -127,64 +126,12 @@ def _owned(entry: dict, uid: str) -> bool:
     return owner is not None and owner == uid
 
 
-class _UndecodableAudio(Exception):
-    """The upload is not a recording we can read."""
-
-
 def _store_reference(audio_bytes: bytes, wav_path: Path) -> float:
-    """
-    Decode an upload to `wav_path` and return its duration. Blocking.
-
-    At most one second past the limit is ever decoded: enough to tell that a
-    sample is too long, without a small, highly compressed upload expanding
-    into hours of audio in memory or on disk.
-    """
-    limit = MAX_DURATION_SECS + 1
-    try:
-        # WAV, FLAC, OGG
-        with sf.SoundFile(io.BytesIO(audio_bytes)) as f:
-            data, samplerate = f.read(frames=limit * f.samplerate), f.samplerate
-        sf.write(str(wav_path), data, samplerate)
-    except Exception as sf_err:
-        logger.debug(f"soundfile could not read audio, falling back to ffmpeg: {sf_err}")
-        # A directory of its own, never VOICE_DIR: nothing the upload could
-        # name is next to it (see app/media_safety.py).
-        with tempfile.TemporaryDirectory(prefix="voice-upload-") as tmp:
-            raw_path = Path(tmp) / "upload"
-            raw_path.write_bytes(audio_bytes)
-            try:
-                subprocess.run(
-                    # 24kHz mono — matches Chatterbox's recommended reference format
-                    [
-                        "ffmpeg",
-                        "-v",
-                        "error",
-                        "-nostdin",
-                        "-y",
-                        *RECORDING_INPUT_ARGS,
-                        "-i",
-                        str(raw_path),
-                        "-vn",
-                        "-t",
-                        str(limit),
-                        "-ar",
-                        "24000",
-                        "-ac",
-                        "1",
-                        str(wav_path),
-                    ],
-                    capture_output=True,
-                    check=True,
-                    timeout=30,
-                )
-            except subprocess.CalledProcessError as e:
-                raise _UndecodableAudio(e.stderr.decode(errors="replace")[-2000:]) from e
-            except subprocess.TimeoutExpired as e:
-                raise _UndecodableAudio("ffmpeg timed out") from e
-    try:
-        return round(sf.info(str(wav_path)).duration, 1)
-    except Exception as e:
-        raise _UndecodableAudio(f"converted file is not a valid WAV: {e}") from e
+    """Decode an upload to `wav_path` and return its duration. Blocking."""
+    # A second of slack: codecs pad, and a recorder stopped at 60 s runs a little over.
+    samples = decode_recording(audio_bytes, REFERENCE_RATE, MAX_DURATION_SECS + 1)
+    sf.write(str(wav_path), samples, REFERENCE_RATE)
+    return round(len(samples) / REFERENCE_RATE, 1)
 
 
 @router.post("/clone")
@@ -226,19 +173,20 @@ async def clone_voice(
                 status_code=400,
                 detail=f"Sample too short ({duration}s). Please record at least {MIN_DURATION_SECS} seconds.",
             )
-        if duration > MAX_DURATION_SECS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Sample too long. Maximum {MAX_DURATION_SECS} seconds allowed.",
-            )
     except HTTPException:
         wav_path.unlink(missing_ok=True)
         raise
-    except _UndecodableAudio as e:
+    except RecordingTooLong:
         wav_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Sample too long. Maximum {MAX_DURATION_SECS} seconds allowed.",
+        )
+    except UndecodableRecording as e:
         logger.warning(f"Could not decode voice sample {voice_id}: {e}")
         raise HTTPException(
-            status_code=422, detail="Could not decode audio. Please upload WAV or WebM."
+            status_code=422,
+            detail="Could not decode audio. Please upload MP3, WAV, M4A, OGG or WebM.",
         )
     except Exception:
         wav_path.unlink(missing_ok=True)

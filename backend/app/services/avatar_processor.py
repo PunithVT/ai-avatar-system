@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from app.config import settings
 
@@ -43,9 +43,7 @@ def _open_image(path: str) -> Image.Image:
                 f"Image is too large ({image.width}x{image.height}). "
                 f"Maximum is {MAX_IMAGE_PIXELS // 1_000_000} megapixels."
             )
-        # Phones store portrait photos sideways plus a rotation tag. The tag
-        # does not survive the re-encode, so it has to be applied here.
-        return ImageOps.exif_transpose(image)
+        image.load()
     except InvalidImageError:
         raise
     except Image.DecompressionBombError as e:
@@ -53,6 +51,36 @@ def _open_image(path: str) -> Image.Image:
     except (OSError, SyntaxError, ValueError) as e:
         # Unidentified, truncated or corrupt: Pillow uses all three.
         raise InvalidImageError("File is not a valid image (JPG, PNG, WEBP)") from e
+    return _upright(image)
+
+
+# EXIF orientation -> what undoes it.
+_UPRIGHT = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+def _upright(image: Image.Image) -> Image.Image:
+    """
+    Apply the rotation tag phones store with a sideways portrait. The tag does
+    not survive the re-encode, so it has to be applied to the pixels.
+
+    Not ImageOps.exif_transpose: that also rewrites the EXIF block, which
+    fails on the malformed ones some editors leave. Bad metadata is no reason
+    to refuse a good picture.
+    """
+    try:
+        turn = _UPRIGHT.get(image.getexif().get(0x0112))
+    except Exception as e:
+        logger.info(f"Ignoring unreadable EXIF: {e!r}")
+        return image
+    return image.transpose(turn) if turn is not None else image
 
 
 class AvatarProcessor:

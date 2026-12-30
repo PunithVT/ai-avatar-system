@@ -4,7 +4,6 @@ into the model at once. The model is a stand-in: no weights are loaded.
 """
 
 import asyncio
-import io
 import threading
 import time
 from types import SimpleNamespace
@@ -41,7 +40,9 @@ class FakeModel:
 def stt(monkeypatch):
     # The recordings here are stand-ins too; tests/test_media_safety.py checks
     # real ones.
-    monkeypatch.setattr("app.services.stt.check_recording", lambda source: None)
+    monkeypatch.setattr(
+        "app.services.stt.decode_recording", lambda source, rate, limit: np.ones(160, np.int16)
+    )
     service = STTService()
     service.provider = "whisper"
     service.model = FakeModel()
@@ -72,13 +73,21 @@ async def test_float_samples_are_passed_as_they_are_and_stereo_is_mixed_down(stt
     assert stt.model.sources[1].shape == (100,) and np.allclose(stt.model.sources[1], 0.3)
 
 
-async def test_paths_and_encoded_bytes_are_handled_as_before(stt, tmp_path):
+async def test_a_recording_is_decoded_before_the_model_sees_it(stt, monkeypatch, tmp_path):
+    """The model opens any file it is given, so it is only ever given samples."""
+    asked = []
+
+    def decode(source, rate, limit):
+        asked.append((source, rate))
+        return np.full(160, 16384, np.int16)
+
+    monkeypatch.setattr("app.services.stt.decode_recording", decode)
     path = str(tmp_path / "input.webm")
     await stt.transcribe(path)
-    assert stt.model.sources[0] == path, "a path is handed over for PyAV to decode"
     await stt.transcribe(b"webm-bytes")
-    assert isinstance(stt.model.sources[1], io.BytesIO)
-    assert stt.model.sources[1].getvalue() == b"webm-bytes"
+    assert asked == [(path, 16000), (b"webm-bytes", 16000)]
+    for given in stt.model.sources:
+        assert given.dtype == np.float32 and np.allclose(given, 0.5)
 
 
 async def test_only_so_many_transcriptions_are_inside_the_model_at_once(stt):

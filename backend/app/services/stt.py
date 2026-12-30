@@ -10,17 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import io
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Union
 
 import numpy as np
-import soundfile as sf
 
 from app.config import settings
-from app.media_safety import check_recording
+from app.media_safety import decode_recording
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +41,10 @@ logger = logging.getLogger(__name__)
 # usefully. More than two only adds contention. The rest wait in line, in
 # arrival order.
 MAX_CONCURRENT_TRANSCRIPTIONS = 2
+
+# Longest voice message transcribed. Far beyond a spoken turn (hands-free stops
+# at 30 s), and small enough that decoding one cannot exhaust memory.
+MAX_RECORDING_SECS = 30 * 60
 
 AudioInput = Union[bytes, str, np.ndarray]
 
@@ -170,25 +172,6 @@ class STTService:
             with self._inflight_lock:
                 self._recordings -= 1
 
-    def _decode_with_soundfile(self, audio_data: Union[bytes, str]) -> np.ndarray:
-        """Fallback decoder for formats PyAV chokes on (raw WAV/FLAC/OGG)."""
-        if isinstance(audio_data, bytes):
-            audio, sample_rate = sf.read(io.BytesIO(audio_data))
-        else:
-            audio, sample_rate = sf.read(audio_data)
-
-        # Mono mixdown
-        if len(audio.shape) > 1:
-            audio = audio.mean(axis=1)
-
-        # Resample to 16 kHz (Whisper's expected rate)
-        if sample_rate != 16000:
-            import librosa
-
-            audio = librosa.resample(audio, orig_sr=sample_rate, target_sr=16000)
-
-        return audio.astype(np.float32)
-
     @staticmethod
     def _as_samples(audio: np.ndarray) -> np.ndarray:
         """Decoded samples in the form faster-whisper takes: float32, 1-D, [-1, 1]."""
@@ -203,51 +186,18 @@ class STTService:
         try:
             assert self.model is not None  # for type checker
 
-            if isinstance(audio_data, np.ndarray):
-                # Already decoded (the WebRTC microphone): nothing for PyAV to
-                # do, and no second decoder to fall back to.
-                segments, info = self.model.transcribe(
-                    self._as_samples(audio_data),
-                    language=language,
-                    beam_size=settings.WHISPER_BEAM_SIZE,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500),
-                )
-                transcription = " ".join(seg.text for seg in segments).strip()
-                logger.info(f"Transcribed {len(transcription)} chars (lang={info.language})")
-                return transcription
-
-            # Hand the path / raw bytes straight to faster-whisper: it decodes
-            # via PyAV, which handles the browser's WebM/Opus mic recordings
-            # (libsndfile can NOT — decoding with soundfile first broke every
-            # voice turn coming from MediaRecorder). PyAV also resamples to
-            # 16 kHz mono internally, so no librosa pass is needed.
-            source = io.BytesIO(audio_data) if isinstance(audio_data, bytes) else audio_data
-            try:
-                # faster-whisper opens the file with no limits on what it may
-                # be. A refusal lands in the fallback below, which is safe:
-                # libsndfile reads recordings only, never playlists.
-                check_recording(audio_data)
-                segments, info = self.model.transcribe(
-                    source,
-                    language=language,
-                    beam_size=settings.WHISPER_BEAM_SIZE,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500),
-                )
-                transcription = " ".join(seg.text for seg in segments).strip()
-            except Exception as decode_err:
-                logger.warning(f"PyAV decode failed ({decode_err}); retrying via soundfile")
-                audio = self._decode_with_soundfile(audio_data)
-                segments, info = self.model.transcribe(
-                    audio,
-                    language=language,
-                    beam_size=settings.WHISPER_BEAM_SIZE,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500),
-                )
-                transcription = " ".join(seg.text for seg in segments).strip()
-
+            if not isinstance(audio_data, np.ndarray):
+                # Decoded here rather than by faster-whisper, which would open
+                # any kind of file and decode all of it (app/media_safety.py).
+                audio_data = decode_recording(audio_data, 16000, MAX_RECORDING_SECS)
+            segments, info = self.model.transcribe(
+                self._as_samples(audio_data),
+                language=language,
+                beam_size=settings.WHISPER_BEAM_SIZE,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500),
+            )
+            transcription = " ".join(seg.text for seg in segments).strip()
             logger.info(f"Transcribed {len(transcription)} chars (lang={info.language})")
             return transcription
 
