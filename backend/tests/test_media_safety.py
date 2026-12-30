@@ -137,6 +137,78 @@ def test_a_recording_cut_off_mid_write_yields_what_it_holds(tmp_path):
     assert 16000 < len(got) < 64000
 
 
+def _wav_claiming(rate, seconds=1):
+    """A valid WAV whose header says `rate`, whatever it was made at."""
+    import struct
+
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(8000 * seconds, np.int16), 8000, format="WAV", subtype="PCM_16")
+    data = bytearray(buf.getvalue())
+    at = data.index(b"fmt ") + 12
+    data[at : at + 8] = struct.pack("<II", rate, min(rate * 2, 2**32 - 1))
+    return bytes(data)
+
+
+@pytest.mark.parametrize("rate", [1, 3, 130_000_007])
+def test_an_implausible_sample_rate_is_refused_before_converting(monkeypatch, rate):
+    """150 bytes claiming 1 Hz made one frame hours long: a 2 GB allocation."""
+    import av
+
+    def never(**kw):
+        raise AssertionError("a resampler was built for it")
+
+    monkeypatch.setattr(av, "AudioResampler", never)
+    with pytest.raises(UndecodableRecording, match="sample rate"):
+        decode_recording(_wav_claiming(rate), 16000, 60)
+
+
+def test_a_frame_longer_than_the_limit_is_not_converted(monkeypatch):
+    import av
+
+    class NoResample:
+        def __init__(self, **kw):
+            pass
+
+        def resample(self, frame):
+            raise AssertionError("converted before checking")
+
+    monkeypatch.setattr(av, "AudioResampler", NoResample)
+    with pytest.raises(RecordingTooLong):
+        decode_recording(_wav_claiming(4000), 16000, 0.01)
+
+
+@needs_ffmpeg
+def test_only_a_file_that_keeps_changing_format_is_refused(tmp_path):
+    """Every change builds a resampler: 134 KB of them held a thread for 20 s."""
+    wav = _tone(tmp_path / "s.wav", 0.5)
+    parts = [
+        _encode(wav, tmp_path / f"{rate}.aac", "-ar", str(rate)).read_bytes()
+        for rate in (32000, 44100)
+    ]
+    once = decode_recording(b"".join(parts), 16000, 60)
+    assert len(once) == pytest.approx(16000, abs=3000), "both halves, one change"
+    with pytest.raises(UndecodableRecording, match="keeps changing"):
+        decode_recording(b"".join(parts * 10), 16000, 60)
+
+
+def test_decoding_has_a_deadline(tmp_path, monkeypatch):
+    import app.media_safety as media
+
+    monkeypatch.setattr(media, "_MAX_DECODE_SECS", -1.0)
+    with pytest.raises(UndecodableRecording, match="too long to decode"):
+        decode_recording(str(_tone(tmp_path / "s.wav", 1)), 16000, 60)
+
+
+@needs_ffmpeg
+def test_damaged_packets_cost_only_themselves(tmp_path):
+    src = _encode(_tone(tmp_path / "s.wav", 20), tmp_path / "s.aac").read_bytes()
+    rng = np.random.default_rng(1)
+    for _ in range(150):
+        data = bytearray(src)
+        data[int(rng.integers(len(data)))] ^= int(rng.integers(1, 256))
+        assert len(decode_recording(bytes(data), 16000, 60)) > 16000 * 19
+
+
 @pytest.mark.parametrize("junk", [b"", b"\0" * 4096, b"not audio " * 500])
 def test_junk_is_undecodable(junk):
     with pytest.raises(UndecodableRecording):
