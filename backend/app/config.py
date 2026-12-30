@@ -7,7 +7,23 @@ from pydantic_settings import BaseSettings
 # Resolve .env path relative to this file's location (always project root)
 _ENV_FILE = str(Path(__file__).resolve().parent.parent.parent / ".env")
 
-_WEAK_SECRETS = {"change-this-secret-key", "change-this-jwt-secret", "change-this-jwt-secret-key"}
+# How the stand-ins for a signing key in our example files and docs begin.
+# Several are 32+ characters long, so the length check alone lets them through
+# — and anyone who has read the repository can sign tokens with them. "$(" is
+# a shell command pasted into .env, where nothing evaluates it.
+# scripts/generate_secrets.sh replaces values matching this same list.
+_PLACEHOLDER_SECRET_PREFIXES = (
+    "generate-with",
+    "replace_with",
+    "your-",
+    "your_",
+    "change-this",
+    "change_this",
+    "$(",
+)
+# 32 random hex digits have ~14 different characters; "aaaa…" or "1212…" is a
+# hand-typed filler.
+_MIN_DISTINCT_SECRET_CHARS = 6
 
 
 class Settings(BaseSettings):
@@ -445,12 +461,22 @@ class Settings(BaseSettings):
             ("SECRET_KEY", self.SECRET_KEY),
             ("JWT_SECRET_KEY", self.JWT_SECRET_KEY),
         ):
-            if value in _WEAK_SECRETS:
+            value = value.strip()
+            if value.lower().startswith(_PLACEHOLDER_SECRET_PREFIXES):
                 raise ValueError(
-                    f"{field} is set to an insecure default — set a strong random value in .env"
+                    f"{field} is still a placeholder — generate a random value with: "
+                    "openssl rand -hex 32"
                 )
             if len(value) < 32:
-                raise ValueError(f"{field} must be at least 32 characters")
+                raise ValueError(
+                    f"{field} must be at least 32 characters — generate one with: "
+                    "openssl rand -hex 32"
+                )
+            if len(set(value)) < _MIN_DISTINCT_SECRET_CHARS:
+                raise ValueError(
+                    f"{field} is too repetitive to be secret — generate a random value "
+                    "with: openssl rand -hex 32"
+                )
         return self
 
     model_config = {
