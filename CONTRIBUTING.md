@@ -8,9 +8,12 @@ Thank you for your interest in contributing! Here's everything you need to know.
 git clone https://github.com/PunithVT/ai-avatar-system.git
 cd ai-avatar-system
 
+# Settings
+cp .env.example .env
+bash scripts/generate_secrets.sh   # the app refuses to start without real keys
+
 # Backend
 cd backend && pip install -r requirements.txt
-cp .env.example .env
 
 # Frontend
 cd ../frontend && npm install
