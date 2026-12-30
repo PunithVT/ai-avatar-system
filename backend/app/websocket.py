@@ -3,7 +3,6 @@ import base64
 import json
 import logging
 import os
-import re
 import shutil
 import stat
 import tempfile
@@ -22,6 +21,8 @@ from app.config import settings
 from app.media_safety import RecordingTooLong, UndecodableRecording
 from app.services.animator import avatar_animator
 from app.services.llm import (
+    DEFAULT_SYSTEM_PROMPT,
+    SPOKEN_OUTPUT_RULES,
     LLMAuthError,
     LLMError,
     LLMRateLimited,
@@ -29,6 +30,7 @@ from app.services.llm import (
     LLMUnavailable,
     llm_service,
 )
+from app.services.speech_text import SpeechChunker, speakable
 from app.services.storage import storage_service
 from app.services.streaming_stt import streaming_stt
 from app.services.stt import stt_service
@@ -89,60 +91,6 @@ def _write_private_bytes(path: Path, data: bytes) -> None:
         os.chmod(str(path), _OWNER_ONLY_FILE)
     except OSError:
         pass
-
-
-# ── chunking thresholds (first-frame latency vs prosody trade-off) ──────────
-# The opening fragment ships at the first CLAUSE boundary (comma/semicolon/
-# colon/dash) once it's long enough, so audio+video start as early as
-# possible. Every chunk after that uses SENTENCE boundaries — fewer TTS
-# calls and smoother prosody for the bulk of the reply.
-_MIN_SENTENCE_LEN = 8
-_MIN_FIRST_CHUNK_LEN = 10  # ship the opening clause fast (~2 words)
-# Force-flush a run-on with no usable punctuation so we never stall waiting
-# for a boundary that may never come.
-_MAX_CHUNK_CHARS = 200
-
-# Boundary regexes. Lookbehind keeps the punctuation attached to the chunk
-# (better TTS prosody than trailing a bare clause).
-_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
-_CLAUSE_RE = re.compile(r"(?<=[.!?,;:—])\s+")
-
-
-def _drain_chunks(buf: str, sep_re: "re.Pattern[str]", min_len: int, max_len: int):
-    """
-    Pull speakable chunks out of an in-progress LLM buffer without ever
-    dropping text. Returns (chunks_ready_to_speak, remaining_buffer).
-
-    A chunk is emitted at a punctuation boundary only once the text up to
-    that boundary is at least `min_len` chars — short leading fragments
-    (e.g. "Hi,") stay in the buffer and merge forward instead of being
-    spoken as their own tiny clip. A run-on longer than `max_len` with no
-    usable boundary is force-flushed at the last space.
-    """
-    chunks: list[str] = []
-
-    # Emit complete punctuation-bounded segments that meet the length bar.
-    while True:
-        emitted = False
-        for m in sep_re.finditer(buf):
-            head = buf[: m.end()].strip()
-            if len(head) >= min_len:
-                chunks.append(head)
-                buf = buf[m.end() :]
-                emitted = True
-                break
-        if not emitted:
-            break
-
-    # Backstop: no punctuation but the buffer is getting long — cut at a space.
-    while len(buf) >= max_len:
-        cut = buf.rfind(" ", 0, max_len)
-        if cut <= 0:
-            break
-        chunks.append(buf[:cut].strip())
-        buf = buf[cut:].lstrip()
-
-    return chunks, buf
 
 
 # Per-message input cap. Long inputs waste LLM tokens and create DoS surface.
@@ -334,22 +282,26 @@ def _llm_error_message(exc: LLMError) -> str:
 _MEMORY_PREAMBLE = "Earlier in this same conversation (summarised):"
 
 
-def _compose_system_prompt(base: Optional[str], summary: Optional[str]) -> Optional[str]:
+def _compose_system_prompt(base: Optional[str], summary: Optional[str]) -> str:
     """
-    Fold a conversation summary into the avatar's system prompt.
+    The system prompt for a live turn: the avatar's persona (or the default
+    one), how to write for speech, and the conversation summary if any.
+
+    Built here, for every provider and whether or not there is a persona:
+    left to the provider code, OpenAI-compatible models were sent no prompt at
+    all, and any persona or summary replaced the one line that said the reply
+    would be spoken. The internal summarisation calls keep their own prompt.
 
     Kept pure so the composition can be tested without a websocket, an LLM or a
     database — the parts most likely to be wrong here are ordering and what
     happens when either half is missing.
     """
-    if not summary:
-        return base
-    memory_block = f"{_MEMORY_PREAMBLE}\n{summary}"
-    if not base:
-        return memory_block
     # Persona first: it governs how the avatar speaks, and burying it under a
     # wall of recalled context makes models drift off-character.
-    return f"{base}\n\n{memory_block}"
+    parts = [base or DEFAULT_SYSTEM_PROMPT, SPOKEN_OUTPUT_RULES]
+    if summary:
+        parts.append(f"{_MEMORY_PREAMBLE}\n{summary}")
+    return "\n\n".join(parts)
 
 
 def _llm_view(messages: List[dict]) -> List[dict]:
@@ -2444,8 +2396,18 @@ class ConnectionManager:
                 session_id, {"type": "status", "message": "Thinking…", "stage": "llm"}
             )
 
-            # Bounded queue prevents the LLM producer from racing too far ahead
-            sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
+            # Unbounded. A bound here made the producer wait for the animation,
+            # and with it everything else the producer does: the text on
+            # screen stalled mid-reply, the final `message` and the save came
+            # late, and the provider's stream was held open throughout. These
+            # are short strings, and LLM_MAX_TOKENS bounds their total; how
+            # far SYNTHESIS runs ahead is bounded by _animate_from_queue.
+            #
+            # The price: an interruption during a long reply usually finds all
+            # of it generated (and billed) and committed, so the history holds
+            # sentences the user never heard — as it always has for replies of
+            # a few sentences.
+            sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
 
             # Parent span for the whole turn — child spans (llm.stream,
             # tts.synthesize, avatar.animate, storage.upload) nest under it
@@ -2531,15 +2493,20 @@ class ConnectionManager:
         Latency strategy: the FIRST chunk is split on clause boundaries with
         a low length bar so TTS+animation can start within the opening few
         words; every chunk after that uses sentence boundaries for smoother
-        prosody and fewer synthesis calls. Returns the complete response text.
+        prosody and fewer synthesis calls (see SpeechChunker). Returns the
+        complete response text.
 
         `progress["text"]` tracks the reply so far, for the caller to keep if
         this turn is cancelled. `on_complete(text)` is called as soon as the
         model has finished, before the remaining sentences are spoken.
         """
-        buf = ""
         full_text = ""
-        first_chunk_sent = False
+        chunker = SpeechChunker()
+
+        async def enqueue(pieces: List[str]) -> None:
+            for piece in pieces:
+                if piece.strip():
+                    await queue.put(piece.strip())
 
         try:
             with span("llm.stream", **{"history_len": len(messages)}):
@@ -2548,40 +2515,32 @@ class ConnectionManager:
                         break  # client disconnected
 
                     full_text += token
-                    buf += token
                     if progress is not None:
                         progress["text"] = full_text
 
                     # Send live token to frontend
                     await self.send_message(session_id, {"type": "token", "token": token})
 
-                    sep = _SENTENCE_RE if first_chunk_sent else _CLAUSE_RE
-                    min_len = _MIN_SENTENCE_LEN if first_chunk_sent else _MIN_FIRST_CHUNK_LEN
-                    chunks, buf = _drain_chunks(buf, sep, min_len, _MAX_CHUNK_CHARS)
-                    for chunk in chunks:
-                        await queue.put(chunk)
-                        first_chunk_sent = True
+                    await enqueue(chunker.feed(token))
 
             if on_complete is not None:
                 on_complete(full_text)
 
             # Flush any remaining tail — it's the end of the reply, so speak it
             # even if it's short.
-            remainder = buf.strip()
-            if remainder:
-                await queue.put(remainder)
+            await enqueue(chunker.flush())
 
         except asyncio.CancelledError:
             # The consumer is being cancelled with us, so nothing will ever
-            # read this queue again. Do NOT wait on it: a `finally` that awaited
-            # put(None) here blocked forever whenever the queue was full (any
-            # reply long enough to get ahead of the animation), leaving the
-            # turn task and the provider's HTTP stream open for good.
+            # read this queue again. Do NOT wait on it: when the queue had a
+            # bound, a `finally` that awaited put(None) here blocked forever
+            # whenever it was full, leaving the turn task and the provider's
+            # HTTP stream open for good.
             raise
         except Exception as e:
             logger.error(f"LLM producer error [{session_id}]: {e}")
-            # The consumer is still running (gather does not cancel siblings),
-            # so it will make room; tell it there is nothing more to wait for.
+            # The consumer is still running (gather does not cancel siblings);
+            # tell it there is nothing more to wait for.
             await queue.put(None)
             raise
 
@@ -2662,10 +2621,14 @@ class ConnectionManager:
                         break
                     if session_id not in self.active_connections:
                         continue  # client gone: keep draining, do no work
-                    if not sayable(sentence):
+                    # Only the voice gets the cleaned text. The clip carries
+                    # the sentence as written, like the transcript.
+                    said = speakable(sentence)
+                    if not sayable(said):
                         # An emoji, a dash, "..." — usually the tail the
-                        # splitter cut off a finished sentence. There is
-                        # nothing to say, whichever engine is asked (each
+                        # splitter cut off a finished sentence — or a block
+                        # of code. There is nothing to say, whichever engine
+                        # is asked (each
                         # makes a noise or a failure of it), so it is not
                         # asked: no file, no chunk, no gap in the numbering
                         # (chunks are numbered as they are sent), and not a
@@ -2679,13 +2642,13 @@ class ConnectionManager:
                         with span(
                             "tts.synthesize",
                             **{
-                                "chars": len(sentence),
+                                "chars": len(said),
                                 "lang": language,
                                 "cloned": bool(speaker_wav),
                             },
                         ):
                             synth = await tts_service.synthesize(
-                                text=sentence,
+                                text=said,
                                 output_path=str(tmp_audio),
                                 speaker_wav=speaker_wav,
                                 language=language,

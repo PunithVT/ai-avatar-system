@@ -16,13 +16,28 @@ import asyncio
 import pytest
 
 from app.config import settings
+from app.services.llm import DEFAULT_SYSTEM_PROMPT, SPOKEN_OUTPUT_RULES
 from app.websocket import ConnectionManager, _compose_system_prompt, _llm_view
 
 
 # ── prompt composition ───────────────────────────────────────────────────
-def test_no_summary_leaves_the_prompt_untouched():
-    assert _compose_system_prompt("You are Nova.", None) == "You are Nova."
-    assert _compose_system_prompt("You are Nova.", "") == "You are Nova."
+@pytest.mark.parametrize("summary", [None, "", "They discussed sailboats."])
+@pytest.mark.parametrize("persona", [None, "", "You are Nova."])
+def test_every_turn_is_told_its_reply_will_be_spoken(persona, summary):
+    """
+    A persona or a summary used to replace the only line that said so, and
+    with neither an OpenAI-compatible model was sent no prompt at all.
+    """
+    out = _compose_system_prompt(persona, summary)
+    assert out.startswith(persona or DEFAULT_SYSTEM_PROMPT)
+    assert SPOKEN_OUTPUT_RULES in out
+    assert ("sailboats" in out) == bool(summary)
+
+
+def test_the_spoken_rules_do_not_pull_replies_into_english():
+    assert "reply in the language the user is speaking" in SPOKEN_OUTPUT_RULES
+    # A persona that fixes the language (a French tutor) comes first and wins.
+    assert "Unless told otherwise above" in SPOKEN_OUTPUT_RULES
 
 
 def test_summary_is_appended_after_the_persona():
@@ -33,17 +48,15 @@ def test_summary_is_appended_after_the_persona():
     out = _compose_system_prompt("You are Nova.", "They discussed sailboats.")
     assert out.index("You are Nova.") < out.index("They discussed sailboats.")
     assert "Earlier in this same conversation" in out
+    assert out.index(SPOKEN_OUTPUT_RULES) < out.index("They discussed sailboats.")
 
 
 def test_summary_alone_still_produces_a_usable_prompt():
     """An avatar with no persona set must still receive its memory."""
     out = _compose_system_prompt(None, "They discussed sailboats.")
-    assert "They discussed sailboats." in out
-    assert out.startswith("Earlier in this same conversation")
-
-
-def test_no_persona_and_no_summary_is_none():
-    assert _compose_system_prompt(None, None) is None
+    assert out.endswith(
+        "Earlier in this same conversation (summarised):\nThey discussed sailboats."
+    )
 
 
 # ── when the summary is produced ─────────────────────────────────────────
