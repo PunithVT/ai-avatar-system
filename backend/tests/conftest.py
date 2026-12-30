@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.v1.users import create_access_token, get_password_hash
 from app.database import Base, get_db
+from app.middleware.rate_limiter import RateLimitMiddleware
 from app.models import User  # noqa: F401 — ensures models are registered on Base
 from main import app
 
@@ -65,6 +66,20 @@ async def db_session(test_engine):
     )
     async with session_factory() as session:
         yield session
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """
+    Every test signs in from the same address, so a quick run of the suite
+    could spend the per-IP sign-in allowance and fail whichever test was next.
+    """
+    layer = app.middleware_stack
+    while layer is not None:
+        if isinstance(layer, RateLimitMiddleware):
+            layer._minute_buckets.clear()
+            layer._hour_buckets.clear()
+        layer = getattr(layer, "app", None)
 
 
 @pytest.fixture

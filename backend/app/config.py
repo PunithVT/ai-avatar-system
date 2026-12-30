@@ -345,6 +345,12 @@ class Settings(BaseSettings):
     # Rate Limiting
     RATE_LIMIT_PER_MINUTE: int = 60
     RATE_LIMIT_PER_HOUR: int = 1000
+    # Sign-in, registration and "Continue as Guest" have a bucket of their
+    # own, always per IP address, so neither guessing passwords nor minting
+    # guests can be spread over tokens. Roomy enough for an office behind one
+    # address.
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 30
+    AUTH_RATE_LIMIT_PER_HOUR: int = 300
 
     # Load the speech and lip-sync models when the server starts instead of on
     # the first turn. Off by default so development restarts stay quick; turn
