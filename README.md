@@ -942,6 +942,8 @@ A clear, well-lit frontal face photo (JPEG/PNG/WebP). Avoid sunglasses or heavy 
 
 Contributions welcome! Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
+Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
+
 ```bash
 git clone https://github.com/PunithVT/ai-avatar-system.git
 git checkout -b feat/my-feature
