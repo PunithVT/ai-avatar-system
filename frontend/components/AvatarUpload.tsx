@@ -5,8 +5,12 @@ import { Upload, Loader2, X, CheckCircle2, ImagePlus, Sparkles, AlertCircle } fr
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'react-hot-toast'
 import { api } from '@/lib/api'
+import { errorMessage } from '@/lib/errors'
 
 const MAX_BYTES = 10 * 1024 * 1024
+// What the server decodes. Naming the types (rather than image/*) also makes
+// iOS convert a HEIC photo to JPEG as it is picked.
+const ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 
 export function AvatarUpload() {
   const [dragActive, setDragActive] = useState(false)
@@ -39,14 +43,15 @@ export function AvatarUpload() {
       setError(null)
       queryClient.invalidateQueries({ queryKey: ['avatars'] })
     },
-    onError: () => {
-      toast.error('Upload failed — please try again')
+    onError: (err) => {
+      // The server says what is wrong with the photo; retrying will not help.
+      toast.error(errorMessage(err, 'Upload failed — please try again'))
     },
   })
 
   const processFile = (picked: File) => {
     setError(null)
-    if (!picked.type.startsWith('image/')) {
+    if (!ACCEPTED_TYPES.includes(picked.type)) {
       setError('Please upload a JPG, PNG, or WEBP image.')
       return
     }
@@ -133,7 +138,7 @@ export function AvatarUpload() {
           <input
             type="file"
             id="avatar-upload"
-            accept="image/*"
+            accept={ACCEPTED_TYPES.join(',')}
             onChange={handleChange}
             aria-label="Choose an avatar photo"
             className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
