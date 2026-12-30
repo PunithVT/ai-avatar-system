@@ -179,6 +179,28 @@ CASES = {
             "Close it.",
         ],
     ),
+    "marks-mentioned-with-one-word-after": (
+        "You open it with ```.\nThen write the code. Then close it.",
+        ["You open it with ```.", "Then write the code.", "Then close it."],
+    ),
+    "marks-mentioned-in-list-items": (
+        "Do it like this.\n- Put ``` before the code\n- Put ``` after the code\nThat is all of it. Goodbye now.",
+        [
+            "Do it like this.",
+            "- Put ``` before the code",
+            "- Put ``` after the code\nThat is all of it.",
+            "Goodbye now.",
+        ],
+    ),
+    "code-on-the-line-that-opens-the-fence": (
+        "Run this: ```npm install express\nnpm start\n```\nThen open the page. It should say hello.",
+        [
+            "Run this:",
+            "```npm install express\nnpm start\n```",
+            "Then open the page.",
+            "It should say hello.",
+        ],
+    ),
     "fence-with-a-title-in-a-list": (
         "Here are the steps.\n- ```js title=a b\nx. y. z\n```\nThat is all of it.",
         ["Here are the steps.", "-", "```js title=a b\nx. y. z\n```", "That is all of it."],
@@ -447,6 +469,32 @@ def test_the_length_bars_are_met_in_speech_not_characters():
 )
 def test_what_is_said(text, said):
     assert speakable(text) == said
+
+
+@pytest.mark.parametrize("size", [1, 4, 999])
+@pytest.mark.parametrize(
+    "text,said",
+    [
+        (
+            "Wrap your code in fences. ``` goes on the line before\nand on the line after the code. Then save it.",
+            "Wrap your code in fences. goes on the line before and on the line after the code. Then save it.",
+        ),
+        (
+            'Run this: ```js title="a.js"\nlet a = 1\n```\nThen open the page. It says hello.',
+            "Run this: Then open the page. It says hello.",
+        ),
+        (
+            "Put ``` before the code\n" + "and go on writing. " * 40 + "Goodbye now.",
+            "Put before the code " + "and go on writing. " * 40 + "Goodbye now.",
+        ),
+    ],
+)
+def test_what_is_said_of_a_whole_reply(text, said, size):
+    """The pieces are judged as the reply was, not each as if it stood alone."""
+    c = SpeechChunker()
+    pieces = [p for i in range(0, len(text), size) for p in c.feed(text[i : i + size])] + c.flush()
+    assert "".join(pieces) == text
+    assert " ".join(" ".join(map(speakable, pieces)).split()) == said
 
 
 @pytest.mark.parametrize("size", [1, 4, 9])

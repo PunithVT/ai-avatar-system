@@ -69,9 +69,12 @@ if [ -e "$APP_DIR/.git" ]; then
   git pull --ff-only origin main || {
     echo ""
     echo "ERROR: could not update $APP_DIR (see git's message above). Nothing was changed."
-    echo "  If it mentions local changes or diverging branches, look at them with:"
-    echo "    cd $APP_DIR && git status"
-    echo "  then commit or undo them and run this script again."
+    echo "  See what was changed on this server with: cd $APP_DIR && git status"
+    echo "  To keep those changes on top of the update, if git mentions local changes:"
+    echo "    git stash && git pull --ff-only origin main && git stash pop"
+    echo "  or, if they were committed and it cannot fast-forward:"
+    echo "    git pull --rebase origin main"
+    echo "  Then run this script again."
     exit 1
   }
 elif [ -e "$APP_DIR" ] && [ -n "$(ls -A "$APP_DIR")" ]; then

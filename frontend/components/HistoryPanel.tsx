@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import { api } from '@/lib/api'
+import { errorMessage } from '@/lib/errors'
 import { fetchHistoryPage, mergeHistoryPages } from '@/lib/historyPages'
 import { isImeKey } from '@/lib/ime'
 import type { ChatMessage, Avatar } from '@/lib/types'
@@ -147,8 +148,8 @@ export function HistoryPanel({ onResume }: HistoryPanelProps) {
       await api.summarizeConversation(convId)
       toast.success('Summary generated', { icon: '✨' })
       queryClient.invalidateQueries({ queryKey: ['history'] })
-    } catch {
-      toast.error('Could not summarize — backend or LLM unavailable')
+    } catch (err) {
+      toast.error(errorMessage(err, 'Could not summarize — backend or LLM unavailable'))
     } finally {
       setSummarizingId(null)
     }

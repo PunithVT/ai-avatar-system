@@ -9,7 +9,7 @@ import time
 import pytest
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
@@ -113,6 +113,30 @@ async def test_summarize_of_a_conversation_deleted_meanwhile_is_404(pooled, monk
     monkeypatch.setattr(conversations.llm_service, "generate_response", llm)
     r = await client.post("/api/v1/conversations/c1/summarize")
     assert r.status_code == 404, r.text
+
+
+@pytest.mark.parametrize("change", ["delete", "edit"])
+async def test_a_summary_of_a_message_changed_meanwhile_is_not_kept(pooled, monkeypatch, change):
+    """Deleted has to mean the avatar no longer knows it."""
+    client, _, sm = pooled
+    async with sm() as db:
+        message_id = (await db.execute(select(Message.id))).scalar_one()
+    url = f"/api/v1/messages/{message_id}"
+
+    async def llm(**_):
+        r = await (
+            client.delete(url)
+            if change == "delete"
+            else client.patch(url, json={"content": "something else"})
+        )
+        assert r.is_success, r.text
+        return "They said hello."
+
+    monkeypatch.setattr(conversations.llm_service, "generate_response", llm)
+    r = await client.post("/api/v1/conversations/c1/summarize")
+    assert r.status_code == 409, r.text
+    async with sm() as db:
+        assert (await db.execute(select(Conversation.summary))).scalar_one() is None
 
 
 async def test_voice_preview_holds_no_connection_during_synthesis(

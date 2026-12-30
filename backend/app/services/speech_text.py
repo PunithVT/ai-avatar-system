@@ -99,9 +99,34 @@ _FENCE_RE = re.compile(r"`{3,}|(?:\A|(?<=\n))[ \t]*~{3,}")
 _UNDECIDED = -1
 
 
+# What may follow the marks that open a block when it is a language: "c++".
+_LANGUAGE_RE = re.compile(r"\{?\.?[A-Za-z][\w+#.-]*(?<!\.)\}?\Z")
+_SENTENCE_END_RE = re.compile(r"[.,!?。，！？]\Z|[^()]:\Z")
+# Where a block that may not be one is given up on: a blank line, a list item.
+_PARAGRAPH_END_RE = re.compile(rf"\n[ \t]*(?:\n|(?:[-*•+]|{_LIST_NUMBER})[ \t])")
+_DOUBTFUL_FENCE_LEN = 200
+
+
+class Piece(str):
+    """A piece of the reply. `mid_line`: the one before it ended in the same line."""
+
+    mid_line = False
+
+
 def _has_words(line: str) -> bool:
     """Whether there is more on `line` than indentation or a list marker."""
     return any(ch.isalpha() for ch in line)
+
+
+def _is_prose(info: str) -> bool:
+    """Whether what follows the marks on their line goes on with a sentence."""
+    if not info:
+        return False
+    if not any(ch.isalnum() for ch in info):
+        return True  # "open it with ```."
+    if len(info.split()) == 1:
+        return info[-1] in ".,!?。，！？"
+    return bool(_SENTENCE_END_RE.search(info))
 
 
 def _find_fence(text: str, final: bool, mid_line: bool = False) -> Optional[tuple[int, int]]:
@@ -110,6 +135,10 @@ def _find_fence(text: str, final: bool, mid_line: bool = False) -> Optional[tupl
     _UNDECIDED while the fence has not closed, or while it is not yet clear
     that it is one (```x``` on a single line is inline code). `mid_line`
     says that `text` continues a line which already had words on it.
+
+    Marks can also be what a sentence is about: "type ``` on its own line."
+    Taking those for a fence silences the rest of the reply; not taking a
+    fence for one reads code aloud.
     """
     pos = 0
     while m := _FENCE_RE.search(text, pos):
@@ -120,17 +149,14 @@ def _find_fence(text: str, final: bool, mid_line: bool = False) -> Optional[tupl
         if "`" in info:
             pos = m.end() + len(info)
             continue
-        if newline < 0 and not final:
-            return m.start(), _UNDECIDED
-        # "Type ``` on its own line." is a sentence about the marks. A fence
-        # opened part-way through a line has at most a language after it.
-        line = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
-        in_a_sentence = _has_words(line) or (mid_line and "\n" not in text[: m.start()])
-        if len(info.split()) > 1 and (in_a_sentence or newline < 0):
+        if newline < 0:
+            if not final:
+                return m.start(), _UNDECIDED
+            newline = len(text)
+        info = info.strip()
+        if _is_prose(info):
             pos = m.end()
             continue
-        if newline < 0:
-            return m.start(), len(text)
         mark = m.group().strip()
         # On a line of its own, or after the last line of the code. The run
         # of marks must be over before it can be measured.
@@ -138,6 +164,23 @@ def _find_fence(text: str, final: bool, mid_line: bool = False) -> Optional[tupl
         over = rf"(?!{mark[0]})" if final else rf"(?=[^{mark[0]}])"
         line_end = r"(?=\n|\Z)" if final else r"(?=\n)"
         closing = re.compile(rf"\n[ \t]*{run}{over}|{run}[ \t]*{line_end}").search(text, newline)
+
+        line = text[text.rfind("\n", 0, m.start()) + 1 : m.start()]
+        in_a_sentence = _has_words(line) or (mid_line and "\n" not in text[: m.start()])
+        if in_a_sentence and info and not _LANGUAGE_RE.match(info):
+            # "Run: ```npm install x" or "Put ``` before the code": it is a
+            # fence if it closes soon.
+            paragraph = _PARAGRAPH_END_RE.search(text, newline)
+            limit = newline + _DOUBTFUL_FENCE_LEN
+            if paragraph:
+                limit = min(limit, paragraph.start())
+            if closing and closing.start() < limit:
+                return m.start(), closing.end()
+            # The marks may stand right at the limit, and not be over yet.
+            if not final and not paragraph and len(text) <= limit + _DOUBTFUL_FENCE_LEN:
+                return m.start(), _UNDECIDED
+            pos = m.end()
+            continue
         if closing:
             return m.start(), closing.end()
         return m.start(), len(text) if final else _UNDECIDED
@@ -173,14 +216,19 @@ class SpeechChunker:
     def flush(self) -> List[str]:
         pieces = self._drain(final=True)
         if self._buf:
-            pieces.append(self._buf)
+            pieces.append(self._piece(self._buf))
             self._buf = ""
         return pieces
+
+    def _piece(self, text: str) -> Piece:
+        piece = Piece(text)
+        piece.mid_line = self._mid_line
+        return piece
 
     def _drain(self, final: bool) -> List[str]:
         pieces: List[str] = []
         while cut := self._next_cut(final):
-            piece, self._buf = self._buf[:cut], self._buf[cut:]
+            piece, self._buf = self._piece(self._buf[:cut]), self._buf[cut:]
             self._at_start = False
             last_line = piece.rpartition("\n")[2]
             self._mid_line = _has_words(last_line) or (self._mid_line and "\n" not in piece)
@@ -371,7 +419,9 @@ def speakable(text: str) -> str:
     Only what is unmistakably markup goes. A lone * or _ may be arithmetic
     or a name, and is left alone.
     """
-    while fence := _find_fence(text, final=True):
+    # Judged as the chunker judged it, which saw what came before.
+    mid_line = isinstance(text, Piece) and text.mid_line
+    while fence := _find_fence(text, True, mid_line):
         text = f"{text[: fence[0]]} {text[fence[1] :]}"
     text = _LINK_RE.sub(lambda m: m["label"] or m["dest"], text)
     # The reply ended, or was cut off, part-way through a link's address.

@@ -280,6 +280,9 @@ async def summarize_conversation(
         )
         from app.services.llm import LLMAuthError, LLMError, LLMRateLimited, LLMUnavailable
 
+        summarised = {m.id: m.content for m in messages}
+        session_id = conversation.session_id
+
         # The provider can take a minute to answer. Holding the connection
         # meanwhile let a few dozen of these requests drain the pool and stop
         # every other user's API calls.
@@ -321,6 +324,24 @@ async def summarize_conversation(
         if not result.rowcount:  # deleted while the summary was being written
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found"
+            )
+
+        # A message edited or deleted meanwhile is in this summary as it was,
+        # and the avatar would go on knowing it. Checked after storing: a
+        # change made later than this clears the stored summary itself (see
+        # message_changed), one made earlier is seen here.
+        rows = await db.execute(
+            select(Message.id, Message.content).where(Message.session_id == session_id)
+        )
+        current = {row.id: row.content for row in rows}
+        if any(current.get(id_) != content for id_, content in summarised.items()):
+            await db.execute(
+                update(Conversation).where(Conversation.id == conversation_id).values(summary=None)
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The conversation changed while it was being summarized — try again",
             )
         await db.refresh(conversation)
         logger.info(f"Conversation {conversation_id} summarized ({len(messages)} msgs)")

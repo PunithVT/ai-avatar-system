@@ -451,6 +451,7 @@ def test_deploy_stops_when_the_update_would_not_fast_forward(deploy, sandbox):
     assert "could not update" in result.stdout
     assert (app_dir / ".gitignore").read_text() == "edited on the server\n"
     assert not any("compose" in c for c in sandbox.calls())
+    assert "git stash &&" in result.stdout and "git pull --rebase" in result.stdout
 
 
 def test_deploy_will_not_touch_a_directory_that_is_not_a_checkout(deploy):
