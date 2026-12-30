@@ -130,7 +130,7 @@ export function AvatarUpload() {
           onDragOver={handleDrag}
           onDrop={handleDrop}
           className={`relative cursor-pointer rounded-xl border-2 border-dashed p-10 text-center transition-colors duration-200
- focus-within:border-primary-600 focus-within:shadow-ring
+ focus-ring-within focus-within:border-primary-600
  ${dragActive
    ? 'border-primary-600 bg-primary-50'
    : 'border-gray-300 hover:border-gray-400 hover:bg-gray-50'}`}

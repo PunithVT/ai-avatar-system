@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from 'react'
 import { Keyboard, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
 
 const SHORTCUTS = [
   { keys: ['Enter'], desc: 'Send message' },
@@ -38,9 +39,11 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
     }
   }, [onClose])
 
-  return (
+  // In the body: the page's entrance animation makes a stacking context of
+  // its own, inside which no z-index can get above the nav.
+  return createPortal(
     <div className="scrim" role="dialog" aria-modal="true" aria-labelledby="kbd-title" onClick={onClose}>
-      <div className="card mx-4 w-full max-w-md animate-scale-in rounded-2xl shadow-lg" onClick={(e) => e.stopPropagation()}>
+      <div className="card m-auto w-full max-w-md animate-scale-in rounded-2xl shadow-lg" onClick={(e) => e.stopPropagation()}>
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Keyboard size={18} className="text-primary-600" aria-hidden="true" />
@@ -70,6 +73,7 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
           <kbd className="rounded-xs bg-gray-100 px-1 py-0.5">⌘</kbd>.
         </p>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

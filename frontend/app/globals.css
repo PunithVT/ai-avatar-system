@@ -38,10 +38,12 @@
     color: theme('colors.primary.900');
   }
 
-  /* One focus treatment everywhere, matching --shadow-ring. */
+  /* One focus treatment everywhere. Solid, because the pale ring it replaces
+     had a contrast of 1.2:1 on white, where 3:1 is the least that can be
+     seen. The offset keeps it visible around primary-coloured buttons. */
   :focus-visible {
-    outline: none;
-    @apply ring-4 ring-primary-600/[.12] ring-offset-0;
+    outline: 2px solid theme('colors.primary.600');
+    outline-offset: 2px;
   }
 
   /* The system is quiet; motion should never be the loud part. */
@@ -129,8 +131,7 @@
   .input {
     @apply w-full rounded-md border border-gray-300 bg-white px-3.5 py-2.5
            text-gray-900 placeholder:text-gray-400 shadow-xs
-           transition-shadow duration-150
-           focus:border-primary-300 focus:outline-none focus:ring-4 focus:ring-primary-50;
+           transition-shadow duration-150;
   }
 
   /* Same control as .input. Kept as a second name because every form in the
@@ -139,7 +140,6 @@
     @apply w-full rounded-md border border-gray-300 bg-white px-3.5 py-2.5
            text-sm text-gray-900 placeholder:text-gray-400 shadow-xs
            transition-shadow duration-150
-           focus:border-primary-300 focus:outline-none focus:ring-4 focus:ring-primary-50
            disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500;
   }
 
@@ -188,9 +188,16 @@
     @apply ring-2 ring-inset ring-primary-600/40;
   }
 
-  /* Modal scrim: ink at low opacity so the page stays legible behind it. */
+  /* For a box whose control draws no focus outline of its own. */
+  .focus-ring-within:focus-within {
+    outline: 2px solid theme('colors.primary.600');
+    outline-offset: 2px;
+  }
+
+  /* Modal scrim: ink at low opacity so the page stays legible behind it.
+     The dialog centres itself with m-auto, so a tall one can be scrolled. */
   .scrim {
-    @apply fixed inset-0 z-50 flex items-center justify-center bg-ink/40 backdrop-blur-sm;
+    @apply fixed inset-0 z-[60] flex overflow-y-auto bg-ink/40 p-4 backdrop-blur-sm;
   }
 
   .divider {

@@ -138,7 +138,7 @@
     border:1px solid var(--gray-200);border-radius:8px;background:#fff;
     transition:all .15s;color:var(--gray-900);
   }
-  .input:focus{outline:none;border-color:var(--primary-400);box-shadow:0 0 0 4px var(--primary-50)}
+  :focus-visible{outline:2px solid var(--primary-600);outline-offset:2px}
   .input::placeholder{color:var(--gray-400)}
 
   .label{display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:6px}
@@ -341,7 +341,7 @@
           <tr><td>Placeholder text</td><td><code>gray-400</code></td><td><code>#98a2b3</code></td></tr>
           <tr><td>Border, divider</td><td><code>gray-200</code></td><td><code>#eaecf0</code></td></tr>
           <tr><td>Primary action / link</td><td><code>primary-600</code></td><td><code>#444CE7</code></td></tr>
-          <tr><td>Focus ring</td><td><code>primary-400</code> + <code>primary-50</code></td><td><code>#8098f9</code></td></tr>
+          <tr><td>Focus outline</td><td><code>primary-600</code>, 2px solid, 2px offset</td><td><code>#444ce7</code></td></tr>
           <tr><td>Hero / footer surface</td><td>black</td><td><code>#0a0a0a</code></td></tr>
         </tbody>
       </table>
@@ -436,7 +436,7 @@
       <div class="shadow-demo" style="box-shadow:var(--shadow-md)">shadow-md</div>
       <div class="shadow-demo" style="box-shadow:var(--shadow-lg)">shadow-lg</div>
       <div class="shadow-demo" style="box-shadow:var(--shadow-xl)">shadow-xl</div>
-      <div class="shadow-demo" style="box-shadow:var(--shadow-ring)">shadow-ring (focus)</div>
+      <div class="shadow-demo" style="box-shadow:var(--shadow-ring)">shadow-ring (selected)</div>
     </div>
 
     <h3 style="font-size:18px;margin:32px 0 12px;font-weight:500">Radii</h3>
@@ -482,7 +482,7 @@
     <div class="card" style="max-width:480px">
       <label class="label">Email address</label>
       <input class="input" type="email" placeholder="you@company.com" value="punithvt@rooman.com" readonly />
-      <div style="font-size:12px;color:var(--gray-400);margin-top:6px">Standard <code>.input</code> — focus ring uses primary-400 + primary-50</div>
+      <div style="font-size:12px;color:var(--gray-400);margin-top:6px">Standard <code>.input</code> — focus is the 2px primary-600 outline every control has</div>
     </div>
 
     <h3 style="font-size:18px;margin:24px 0 12px;font-weight:500">Cards</h3>
