@@ -110,7 +110,7 @@ def rig(monkeypatch, tmp_path):
     async def serving_url(key):
         return f"http://test/{key}"
 
-    async def persist(session_id, role, content, latency=None):
+    async def persist(session_id, role, content, latency=None, message_id=None):
         r.persisted.append((role, content))
 
     async def noop(*a, **k):
@@ -1744,7 +1744,7 @@ async def test_an_utterance_from_the_stream_microphone_is_a_normal_turn(rig, mic
     rest = [x["type"] for x in sent[5:]]
     assert rest[0] == "status" and "token" in rest and "message" in rest
     assert rest[-1] == "video_chunk_end" and "video_chunk" in rest
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "what the user said"},
         {"role": "assistant", "content": "A reply."},
     ]
@@ -2248,7 +2248,7 @@ async def test_speech_that_resumes_before_the_transcript_is_one_turn_with_all_th
     assert _of(rig, "transcription") == [{"type": "transcription", "text": "first second"}]
     # No reply was cut, so none is announced as cut; and nothing was refused.
     assert not _of(rig, "interrupted") and not _of(rig, "error")
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "first second"},
         {"role": "assistant", "content": "Answer."},
     ]
@@ -2528,7 +2528,7 @@ async def test_mic_off_leaves_a_turn_whose_words_were_shown(rig, mic):
     await m.handle_mic("s1", False)
     assert m._active_turns.get("s1") is turn and not turn.cancelling()
     await mic.turn()
-    assert m.session_data["s1"]["messages"] == [
+    assert _llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "what the user said"},
         {"role": "assistant", "content": "A reply that takes a moment."},
     ]

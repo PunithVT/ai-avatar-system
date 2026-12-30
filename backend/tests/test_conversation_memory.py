@@ -11,10 +11,12 @@ when the window actually overflows, and above all that nothing about it can
 fail a turn.
 """
 
+import asyncio
+
 import pytest
 
 from app.config import settings
-from app.websocket import ConnectionManager, _compose_system_prompt
+from app.websocket import ConnectionManager, _compose_system_prompt, _llm_view
 
 
 # ── prompt composition ───────────────────────────────────────────────────
@@ -202,3 +204,89 @@ async def test_unknown_session_is_a_noop(manager, monkeypatch):
 
     monkeypatch.setattr("app.websocket.llm_service.generate_response", _spy)
     await manager._roll_memory("does-not-exist", [{"role": "user", "content": "hi"}])
+
+
+# ── edited and deleted messages ──────────────────────────────────────────
+@pytest.fixture
+def edited(manager, monkeypatch):
+    """A live session with three messages, and a record of what is stored."""
+    manager.stored = []
+
+    async def store(session_id, summary):
+        manager.stored.append(summary)
+
+    monkeypatch.setattr(manager, "_persist_memory_summary", store)
+    manager.session_data["s1"].update(
+        memory_summary="Older things.",
+        messages=[
+            {"id": "m1", "role": "user", "content": "my PIN is 1234"},
+            {"id": "m2", "role": "assistant", "content": "Noted."},
+            {"id": "m3", "role": "user", "content": "thanks"},
+        ],
+    )
+    return manager
+
+
+async def test_a_deleted_message_is_no_longer_sent_to_the_model(edited):
+    history = edited.session_data["s1"]["messages"]
+    await edited.message_changed("s1", "m1", None)
+    assert [m["id"] for m in history] == ["m2", "m3"], "in place: a running turn holds this list"
+    assert "1234" not in str(_llm_view(history))
+
+
+async def test_an_edited_message_is_sent_as_edited(edited):
+    history = edited.session_data["s1"]["messages"]
+    await edited.message_changed("s1", "m1", "my name is Sam")
+    assert _llm_view(history)[0] == {"role": "user", "content": "my name is Sam"}
+
+
+async def test_a_message_still_in_the_window_leaves_the_summary_alone(edited):
+    await edited.message_changed("s1", "m1", None)
+    assert edited.session_data["s1"]["memory_summary"] == "Older things."
+    # The "summarise" button may have written the message into the stored one.
+    assert edited.stored == ["Older things."]
+
+
+async def test_a_message_the_summary_may_hold_takes_the_summary_with_it(edited):
+    await edited.message_changed("s1", "long-gone", None)
+    assert edited.session_data["s1"]["memory_summary"] is None
+    assert edited.stored == [None]
+
+    # Reloaded after a reconnect: in the window AND perhaps in the summary.
+    edited.session_data["s1"].update(memory_summary="Older things.")
+    edited.session_data["s1"]["messages"][0]["maybe_summarised"] = True
+    await edited.message_changed("s1", "m1", "never mind")
+    assert edited.session_data["s1"]["memory_summary"] is None
+    assert edited.stored == [None, None]
+
+
+async def test_with_nobody_connected_the_stored_summary_is_still_cleared(edited):
+    edited.session_data.clear()
+    await edited.message_changed("s1", "m1", None)
+    assert edited.stored == [None]
+
+
+async def test_a_summary_being_made_of_a_deleted_message_is_thrown_away(edited, monkeypatch):
+    """Otherwise it lands a moment after the clearing, deleted text and all."""
+    asked, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_summary(messages, system_prompt=None, thinking=False):
+        asked.set()
+        await gate.wait()
+        return "Their PIN is 1234."
+
+    monkeypatch.setattr("app.websocket.llm_service.generate_response", slow_summary)
+    monkeypatch.setattr(settings, "CONVERSATION_MEMORY", True)
+    history = edited.session_data["s1"]["messages"]
+    dropped = [history.pop(0)]
+    edited._schedule_memory_roll("s1", dropped)
+    edited._schedule_memory_roll("s1", [])  # one queued behind it goes as well
+    await asyncio.wait_for(asked.wait(), 2)
+
+    # Would hang here if it waited for the summary instead of cancelling it.
+    await asyncio.wait_for(edited.message_changed("s1", "m1", None), 2)
+    gate.set()
+    await asyncio.gather(*edited._background, return_exceptions=True)
+    assert edited.session_data["s1"]["memory_summary"] is None
+    assert edited.stored == [None]
+    assert edited._memory_rolls == {}

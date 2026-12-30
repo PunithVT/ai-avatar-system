@@ -617,7 +617,7 @@ async def test_an_utterance_is_transcribed_as_it_is_spoken_and_whisper_is_not_ca
         # The frame the Whisper path sends: no `final` key.
         {"type": "transcription", "text": "w1 w2 w3"},
     ]
-    assert m.session_data["s1"]["messages"] == [
+    assert wsmod._llm_view(m.session_data["s1"]["messages"]) == [
         {"role": "user", "content": "w1 w2 w3"},
         {"role": "assistant", "content": "A reply."},
     ]
@@ -865,7 +865,10 @@ async def test_speech_resuming_before_the_transcript_went_out_is_one_transcripti
     assert streaming.fake.streams[1].heard == [1, 2, 3], "the kept audio, then the new"
     assert [x for x in _of(rig, "user_speech")] == [STARTED, STOPPED_TURN, STARTED, STOPPED_TURN]
     assert not _of(rig, "interrupted"), "nothing was said that could be cut off"
-    assert m.session_data["s1"]["messages"][0] == {"role": "user", "content": "w1 w2 w3"}
+    assert wsmod._llm_view(m.session_data["s1"]["messages"])[0] == {
+        "role": "user",
+        "content": "w1 w2 w3",
+    }
 
 
 async def test_a_continuation_falls_back_to_whisper_with_both_parts_too(rig, mic, streaming):

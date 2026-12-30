@@ -367,7 +367,8 @@ def _llm_view(messages: List[dict]) -> List[dict]:
     Providers differ in how strictly they reject those shapes, and a rejection
     is permanent for the session — every later turn carries the same history.
     So leading assistant messages are dropped and consecutive messages from
-    the same role are merged. The stored history is left untouched.
+    the same role are merged. Only the role and the text go in: the entries
+    also carry ids and flags of ours. The stored history is left untouched.
     """
     view: List[dict] = []
     for m in messages:
@@ -430,6 +431,10 @@ class ConnectionManager:
         # Per session: a callable that records the in-flight turn's reply so
         # far. See _commit_pending_reply.
         self._pending_commits: Dict[str, object] = {}
+        # Per session: the newest memory roll still running, if any. Here
+        # rather than in session_data so that it can be found after a
+        # reconnect. See _schedule_memory_roll.
+        self._memory_rolls: Dict[str, asyncio.Task] = {}
         # Per session: the WebRTC stream its browser negotiated, if any
         # (MEDIA_TRANSPORT=webrtc). Absent means the session is on clips.
         self._streams: Dict[str, AvatarStream] = {}
@@ -637,11 +642,58 @@ class ConnectionManager:
             logger.warning(f"Could not persist memory summary [{session_id}]: {e}")
         logger.info(f"Memory summary updated [{session_id}] ({len(summary)} chars)")
 
-    async def _persist_memory_summary(self, session_id: str, summary: str) -> None:
+    async def message_changed(
+        self, session_id: str, message_id: str, content: Optional[str]
+    ) -> None:
         """
-        Store the summary on the session's Conversation row so it survives a
-        reconnect — otherwise a browser refresh would silently drop everything
-        the summary was carrying.
+        A stored message was edited (`content` is its new text) or deleted
+        (None): make the open conversation, and what is remembered of it,
+        agree. Otherwise the original went on being sent to the model.
+
+        The live history is changed in place, not reloaded: a running turn
+        holds the same list, and a reload would race the background saves.
+
+        A message that is not in it may be in the running summary, which
+        cannot be edited, so the summary is dropped. That costs the avatar
+        what else it remembered from that far back; keeping a text the user
+        was told is gone would be worse.
+
+        Reaches the connections of this process only. A session open in
+        another worker keeps its copy until it reconnects.
+        """
+        data = self.session_data.get(session_id)
+        history: List[dict] = data.get("messages", []) if data else []
+        entry = next((m for m in history if m.get("id") == message_id), None)
+        if entry is not None:
+            if content is None:
+                # By identity: two entries can be equal.
+                history[:] = [m for m in history if m is not entry]
+            else:
+                entry["content"] = content
+
+        if entry is None or entry.get("maybe_summarised"):
+            if data is not None:
+                data["memory_summary"] = None
+            roll = self._memory_rolls.pop(session_id, None)
+            if roll is not None and not roll.done():
+                # It may be summarising this very message, and would store
+                # the result after we had cleared it. Cancels the ones it
+                # waits for, too.
+                roll.cancel()
+                await asyncio.wait({roll})
+
+        # Written even when the live summary stands: the stored one is also
+        # what the conversation's "summarise" button writes, over everything
+        # said so far, and it is what a reconnect would load.
+        await self._persist_memory_summary(
+            session_id, data.get("memory_summary") if data is not None else None
+        )
+
+    async def _persist_memory_summary(self, session_id: str, summary: Optional[str]) -> None:
+        """
+        Store the summary (None to clear it) on the session's Conversation row
+        so it survives a reconnect — otherwise a browser refresh would silently
+        drop everything the summary was carrying.
         """
         try:
             from sqlalchemy import select
@@ -697,7 +749,7 @@ class ConnectionManager:
                 # — message IDs are monotonic UUIDs assigned in insertion order
                 # per session, so they make a reliable secondary key.
                 hist_result = await db.execute(
-                    select(Message.role, Message.content)
+                    select(Message.id, Message.role, Message.content)
                     .where(Message.session_id == session_id)
                     .where(Message.role.in_(("user", "assistant")))
                     .order_by(Message.created_at.desc(), Message.id.desc())
@@ -707,7 +759,8 @@ class ConnectionManager:
                 hist_rows = list(hist_result.all())[::-1]
                 if hist_rows:
                     self.session_data[session_id]["messages"] = [
-                        {"role": row.role, "content": row.content} for row in hist_rows
+                        {"id": row.id, "role": row.role, "content": row.content}
+                        for row in hist_rows
                     ]
                     logger.info(f"Rehydrated {len(hist_rows)} message(s) for session {session_id}")
 
@@ -727,6 +780,11 @@ class ConnectionManager:
                     conversation = conv_result.scalar_one_or_none()
                     if conversation is not None and conversation.summary:
                         self.session_data[session_id]["memory_summary"] = conversation.summary
+                        # The rows above reach further back than the window
+                        # did when it was last trimmed, so some of them are
+                        # in the summary too. See message_changed.
+                        for entry in self.session_data[session_id]["messages"]:
+                            entry["maybe_summarised"] = True
                         logger.info(f"Restored memory summary for session {session_id}")
 
                 avatar = session.avatar
@@ -2094,6 +2152,7 @@ class ConnectionManager:
         role: str,
         content: str,
         latency: Optional[float] = None,
+        message_id: Optional[str] = None,
     ) -> None:
         """Best-effort persist a message; failure must not break the chat pipeline."""
         try:
@@ -2103,6 +2162,7 @@ class ConnectionManager:
             async with AsyncSessionLocal() as db:
                 db.add(
                     Message(
+                        id=message_id or str(uuid.uuid4()),
                         session_id=session_id,
                         role=role,
                         content=content,
@@ -2332,9 +2392,14 @@ class ConnectionManager:
             if not reply or progress["committed"]:
                 return
             progress["committed"] = True
-            messages.append({"role": "assistant", "content": reply})
+            message_id = str(uuid.uuid4())
+            messages.append({"id": message_id, "role": "assistant", "content": reply})
             latency = (datetime.now(timezone.utc) - started_at).total_seconds()
-            self._spawn_bg(self._persist_message(session_id, "assistant", reply, latency=latency))
+            self._spawn_bg(
+                self._persist_message(
+                    session_id, "assistant", reply, latency=latency, message_id=message_id
+                )
+            )
 
         def commit_so_far() -> None:
             commit_reply(progress.get("text") or "")
@@ -2349,7 +2414,10 @@ class ConnectionManager:
             # only on success, so a failed turn's trim was undone and the same
             # messages were summarised again on the next one.)
             messages = data.setdefault("messages", [])
-            messages.append({"role": "user", "content": text})
+            # The database row's id, so that an edit or a deletion made there
+            # can find the entry here (message_changed).
+            message_id = str(uuid.uuid4())
+            messages.append({"id": message_id, "role": "user", "content": text})
 
             # Cap the conversation window. The system prompt is passed
             # separately to the LLM so we don't need to keep it in `messages`.
@@ -2368,7 +2436,7 @@ class ConnectionManager:
 
             # Persist the user turn before kicking off generation so it's
             # durable even if the model fails partway through.
-            await self._persist_message(session_id, "user", text)
+            await self._persist_message(session_id, "user", text, message_id=message_id)
             # Auto-title the conversation from the first user turn (idempotent)
             await self._ensure_conversation_title(session_id, text)
 
@@ -2429,17 +2497,21 @@ class ConnectionManager:
         so two running at once would both start from the same one and the
         slower would overwrite the faster.
         """
-        data = self.session_data.get(session_id)
-        if data is None:
-            return
-        previous: Optional[asyncio.Task] = data.get("_memory_task")
+        previous = self._memory_rolls.get(session_id)
 
         async def _chain() -> None:
             if previous is not None and not previous.done():
                 await asyncio.gather(previous, return_exceptions=True)
             await self._roll_memory(session_id, dropped)
 
-        data["_memory_task"] = self._spawn_bg(_chain())
+        task = self._spawn_bg(_chain())
+        self._memory_rolls[session_id] = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._memory_rolls.get(session_id) is t:
+                self._memory_rolls.pop(session_id, None)
+
+        task.add_done_callback(_done)
 
     # ── streaming pipeline ────────────────────────────────────────────────────
 

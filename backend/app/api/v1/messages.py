@@ -10,6 +10,7 @@ from app.api.v1.users import require_current_user
 from app.database import get_db
 from app.models import Message, Session, User
 from app.schemas import MessageCreate, MessageResponse
+from app.websocket import websocket_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -140,8 +141,13 @@ async def edit_message(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
 
         await _get_owned_session(message.session_id, current_user.id, db)
-        message.content = payload.content.strip()
+        session_id, content = message.session_id, payload.content.strip()
+        message.content = content
         await db.commit()
+        # The avatar may be mid-conversation with the old text in its context.
+        # Before the refresh, which takes a database connection again: this
+        # needs one of its own, and holding two can exhaust the pool.
+        await websocket_manager.message_changed(session_id, message_id, content)
         await db.refresh(message)
         return message
     except HTTPException:
@@ -168,8 +174,11 @@ async def delete_message(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
 
         await _get_owned_session(message.session_id, current_user.id, db)
+        session_id = message.session_id
         await db.delete(message)
         await db.commit()
+        # Deleted has to mean the avatar no longer knows it, too.
+        await websocket_manager.message_changed(session_id, message_id, None)
     except HTTPException:
         raise
     except Exception as e:
