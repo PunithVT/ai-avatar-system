@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import tempfile
 import time
@@ -45,13 +46,26 @@ _OWNER_ONLY_FILE = stat.S_IRUSR | stat.S_IWUSR  # 0o600
 _OWNER_ONLY_DIR = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR  # 0o700
 
 
-def _private_session_dir(session_id: str) -> Path:
+def _session_dir_path(session_id: str, data: Optional[dict]) -> Path:
     """
-    Return (creating if needed) a per-session subdirectory of TMPDIR with
+    Where a connection keeps its temp files; `data` is its session_data.
+
+    One per CONNECTION, not per session: the teardown of an old socket can
+    outlast the arrival of the one that replaces it, and when both shared a
+    directory it deleted the files of the new connection's first turn.
+    (The avatar-session-* prefix is what cleanup_old_files looks for.)
+    """
+    connection = (data or {}).get("connection_id")
+    return TMPDIR / f"avatar-session-{session_id}{f'-{connection}' if connection else ''}"
+
+
+def _private_session_dir(session_id: str, data: Optional[dict]) -> Path:
+    """
+    Return (creating if needed) a connection's subdirectory of TMPDIR with
     mode 0o700. Anything written inside is invisible to other UNIX users —
     cheaper than chmod'ing each tmp file after creation.
     """
-    d = TMPDIR / f"avatar-session-{session_id}"
+    d = _session_dir_path(session_id, data)
     d.mkdir(mode=_OWNER_ONLY_DIR, exist_ok=True)
     # If the dir already existed with a looser mode, tighten it now.
     try:
@@ -516,6 +530,11 @@ class ConnectionManager:
             # The peer connection was negotiated over the old socket and
             # belongs to that browser tab; the new one makes its own offer.
             self._retire_stream(session_id)
+            # Its own teardown will be a no-op (see disconnect), so its files
+            # go now.
+            self._spawn_bg(
+                self._remove_dir(_session_dir_path(session_id, self.session_data.get(session_id)))
+            )
             # Closed in the background, with a deadline, AFTER the new socket
             # is registered below. Awaiting the close here made the new
             # connection wait on the old peer's close handshake — and the
@@ -538,6 +557,8 @@ class ConnectionManager:
             # window. None until the conversation is long enough to lose any.
             "memory_summary": None,
             "user_id": user_id,
+            # Names this connection's temp dir; see _session_dir_path.
+            "connection_id": uuid.uuid4().hex[:12],
             "connected_at": datetime.now(timezone.utc),
             "last_activity": datetime.now(timezone.utc),
         }
@@ -795,7 +816,7 @@ class ConnectionManager:
             task.cancel()
 
         ws = self.active_connections.pop(session_id, None)
-        self.session_data.pop(session_id, None)
+        session_dir = _session_dir_path(session_id, self.session_data.pop(session_id, None))
         self._send_locks.pop(session_id, None)
         self._webrtc_live.discard(session_id)
         self._url_turns.discard(session_id)
@@ -818,17 +839,20 @@ class ConnectionManager:
                     await close(code=1000)
                 except Exception:
                     pass  # already closed by the peer
-        # Best-effort wipe of the per-session temp dir. We use shutil.rmtree
-        # via to_thread because rmtree on a large dir can briefly block.
-        session_dir = TMPDIR / f"avatar-session-{session_id}"
-        if session_dir.exists():
-            try:
-                import shutil
-
-                await asyncio.to_thread(shutil.rmtree, str(session_dir), True)
-            except Exception as e:
-                logger.warning(f"Could not clean session tmp dir for {session_id}: {e}")
+        await self._remove_dir(session_dir)
         logger.info(f"WebSocket disconnected: {session_id}")
+
+    @staticmethod
+    async def _remove_dir(path: Path) -> None:
+        """
+        Best-effort wipe of a connection's temp dir. We use shutil.rmtree via
+        to_thread because rmtree on a large dir can briefly block.
+        """
+        if path.exists():
+            try:
+                await asyncio.to_thread(shutil.rmtree, str(path), True)
+            except Exception as e:
+                logger.warning(f"Could not clean session tmp dir {path.name}: {e}")
 
     @staticmethod
     async def _close_quietly(ws: WebSocket, code: int) -> None:
@@ -2195,7 +2219,9 @@ class ConnectionManager:
         self._spawn_turn(session_id, self._handle_audio_inner(session_id, audio_data))
 
     async def _handle_audio_inner(self, session_id: str, audio_data: str) -> None:
-        tmp_audio = _private_session_dir(session_id) / "input.webm"
+        tmp_audio = (
+            _private_session_dir(session_id, self.session_data.get(session_id)) / "input.webm"
+        )
         try:
             await self.send_message(
                 session_id,
@@ -2542,7 +2568,7 @@ class ConnectionManager:
                 )
             return
 
-        session_dir = _private_session_dir(session_id)
+        session_dir = _private_session_dir(session_id, data)
         # (sentence, audio path, synthesis result), or None for end-of-stream.
         audio_queue: asyncio.Queue = asyncio.Queue(maxsize=2)
         # Every temp file this turn creates, so cancellation at any point

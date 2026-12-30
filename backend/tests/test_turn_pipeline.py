@@ -447,6 +447,47 @@ async def test_a_reconnect_closes_the_old_socket_and_survives_its_teardown(rig, 
     assert "s1" in rig.manager.session_data
 
 
+async def test_a_slow_teardown_does_not_take_the_new_connections_files(rig, monkeypatch, tmp_path):
+    """
+    The temp dir was the session's, so an old socket still closing deleted it
+    from under the first turn of the connection that had replaced it.
+    """
+
+    async def no_load(session_id):
+        return None
+
+    monkeypatch.setattr(rig.manager, "_load_session_data", no_load)
+    m = rig.manager
+
+    def write_file():
+        d = wsmod._private_session_dir("s1", m.session_data["s1"])
+        (d / "input.webm").write_bytes(b"x")
+        return d
+
+    class SlowToClose(FakeWS):
+        async def close(self, code=1000):
+            await asyncio.sleep(0.1)
+
+    first, second, third = SlowToClose(), FakeWS(), FakeWS()
+    await m.connect("s1", first, user_id="u1")
+    old_dir = write_file()
+    teardown = asyncio.create_task(m.disconnect("s1", first))
+    await asyncio.sleep(0.02)
+    await m.connect("s1", second, user_id="u1")
+    new_dir = write_file()
+    await teardown
+    assert not old_dir.exists()
+    assert (new_dir / "input.webm").exists(), "the new connection's file was deleted"
+
+    # A superseded connection never reaches that teardown; its files go too.
+    await m.connect("s1", third, user_id="u1")
+    last_dir = write_file()
+    await _settle(m)
+    assert not new_dir.exists() and last_dir.exists()
+    await m.disconnect("s1", third)
+    assert not list(tmp_path.glob("avatar-session-*"))
+
+
 async def test_a_reconnect_cancels_the_turn_still_streaming_to_the_old_socket(rig, monkeypatch):
     async def no_load(session_id):
         return None
