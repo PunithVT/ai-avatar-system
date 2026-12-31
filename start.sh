@@ -162,6 +162,11 @@ if [[ -z "${ANTHROPIC_API_KEY:-}" && -z "${OPENAI_API_KEY:-}" ]]; then
   warn "Set ANTHROPIC_API_KEY or OPENAI_API_KEY in .env, or use Ollama (LLM_PROVIDER=ollama)."
 fi
 
+if [[ "${AVATAR_ENGINE:-}" == "flashhead" && ! -d "backend/models/SoulX-FlashHead/venv" ]]; then
+  warn "FlashHead is not set up — avatars will be a still image."
+  warn "Run: bash scripts/setup_flashhead.sh"
+fi
+
 # Check MuseTalk lip-sync setup
 _musetalk_ready() {
   [[ -f ".musetalk_ready" ]] && return 0

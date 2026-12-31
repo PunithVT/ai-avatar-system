@@ -168,6 +168,13 @@ AVATAR_ENGINE=musetalk
 AVATAR_RESOLUTION=512
 ```
 
+**FlashHead** (moves the whole head; NVIDIA GPU with about 9 GB of free memory;
+read the licence note in the README first; install once with
+`bash scripts/setup_flashhead.sh`):
+```env
+AVATAR_ENGINE=flashhead
+```
+
 **LiveAvatar** (higher fidelity, minutes per reply, needs 48 GB of GPU memory;
 see the README):
 ```env

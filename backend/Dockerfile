@@ -22,6 +22,9 @@ WORKDIR /app
 # Deliberately NOT using --no-install-recommends: it would shrink the image,
 # but ffmpeg's recommended packages carry optional codecs, and a missing codec
 # surfaces at runtime in the video pipeline rather than at build time.
+#
+# gcc is for the optional FlashHead engine: torch.compile builds a small GPU
+# launcher with it at run time.
 RUN set -eux; \
     apt_ok=0; \
     for attempt in 1 2 3 4 5; do \
@@ -31,6 +34,7 @@ RUN set -eux; \
                 -o Acquire::http::Timeout=30 \
                 ca-certificates \
                 ffmpeg \
+                gcc \
                 libsm6 \
                 libxext6 \
                 libxrender-dev \
