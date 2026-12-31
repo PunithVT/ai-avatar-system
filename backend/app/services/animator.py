@@ -19,6 +19,10 @@ TMPDIR = Path(tempfile.gettempdir())
 
 logger = logging.getLogger(__name__)
 
+# Engines that lip-sync through a persistent worker process, with the name
+# each goes by in logs. They share one protocol: see musetalk_worker.py.
+WORKER_ENGINES = {"musetalk": "MuseTalk", "flashhead": "FlashHead"}
+
 
 def _kill(proc: asyncio.subprocess.Process) -> None:
     """
@@ -59,6 +63,8 @@ class AvatarAnimator:
     Avatar Animation Service.
     Supported engines (set AVATAR_ENGINE in .env):
       - musetalk   : MuseTalk V1.5 — persistent worker (models loaded once)
+      - flashhead  : SoulX-FlashHead Lite — persistent worker in its own Python
+                     environment; animates the whole head, NVIDIA GPU only
       - liveavatar : Alibaba LiveAvatar — higher fidelity, 48 GB+ VRAM, and a
                      full 14B model load per turn (see _animate_liveavatar)
       - simple     : ffmpeg static image + audio, no lip-sync
@@ -74,6 +80,7 @@ class AvatarAnimator:
         self.use_float16 = self.device == "cuda"  # float16 on GPU = ~2× faster via Tensor Cores
         self._initialised = False
         self._musetalk_dir: Optional[Path] = None
+        self._flashhead_dir: Optional[Path] = None
         self._liveavatar_dir: Optional[Path] = None
 
         # Persistent worker handles
@@ -128,6 +135,34 @@ class AvatarAnimator:
                 self._worker_env["PYTHONPATH"] = str(self._musetalk_dir) + (
                     ":" + existing if existing else ""
                 )
+
+        elif self.engine == "flashhead":
+            self._flashhead_dir = self._find_dir(settings.FLASHHEAD_PATH, "flash_head/inference.py")
+            problem = None
+            if self._flashhead_dir is None:
+                problem = f"FlashHead not found at '{settings.FLASHHEAD_PATH}'"
+            elif not self._flashhead_python(self._flashhead_dir).exists():
+                problem = (
+                    "FlashHead's Python environment is missing "
+                    f"({self._flashhead_python(self._flashhead_dir)})"
+                )
+            if problem:
+                logger.warning(
+                    f"{problem}. Run scripts/setup_flashhead.sh to install it. "
+                    "Falling back to simple animation."
+                )
+                self.engine = "simple"
+            elif self.device != "cuda":
+                logger.warning(
+                    "FlashHead requires an NVIDIA GPU. Falling back to simple animation."
+                )
+                self.engine = "simple"
+            else:
+                logger.info(f"FlashHead found at: {self._flashhead_dir}")
+                self._worker_env = os.environ.copy()
+                # Only the checkout: anything the backend has on its path was
+                # installed for a different torch.
+                self._worker_env["PYTHONPATH"] = str(self._flashhead_dir)
 
         elif self.engine == "liveavatar":
             self._liveavatar_dir = self._find_dir(
@@ -189,6 +224,16 @@ class AvatarAnimator:
             "Re-run scripts/setup_musetalk.sh."
         )
 
+    @staticmethod
+    def _flashhead_python(flashhead_dir: Path) -> Path:
+        """
+        The interpreter FlashHead runs under. Not resolved: a virtualenv's
+        python is a symlink, and following it leaves the virtualenv.
+        """
+        if settings.FLASHHEAD_PYTHON:
+            return Path(settings.FLASHHEAD_PYTHON)
+        return flashhead_dir / "venv" / "bin" / "python"
+
     def _find_dir(self, config_path: str, marker_file: str) -> Optional[Path]:
         candidates = [
             Path(config_path),
@@ -210,15 +255,19 @@ class AvatarAnimator:
 
     def worker_state(self) -> str:
         """One-line engine status for /health — is lip-sync actually running?"""
-        if self.engine != "musetalk":
+        if self.engine not in WORKER_ENGINES:
             return self.engine
         if self._worker_proc is not None and self._worker_proc.returncode is None:
-            return "musetalk (worker ready)"
+            return f"{self.engine} (worker ready)"
         if self._worker_start is not None and not self._worker_start.done():
-            return "musetalk (worker loading models)"
+            return f"{self.engine} (worker loading models)"
         if self._worker_failure:
-            return f"musetalk (worker failed — static-image fallback): {self._worker_failure}"
-        return "musetalk (worker not started)"
+            return f"{self.engine} (worker failed — static-image fallback): {self._worker_failure}"
+        return f"{self.engine} (worker not started)"
+
+    @property
+    def _worker_name(self) -> str:
+        return WORKER_ENGINES.get(self.engine, self.engine)
 
     async def _ensure_worker(self) -> asyncio.subprocess.Process:
         """
@@ -240,9 +289,11 @@ class AvatarAnimator:
                 and time.monotonic() - self._worker_failed_at < self._WORKER_RETRY_COOLDOWN_SECS
             ):
                 raise RuntimeError(
-                    f"MuseTalk worker unavailable (retrying later): {self._worker_failure}"
+                    f"{self._worker_name} worker unavailable (retrying later): {self._worker_failure}"
                 )
-            self._worker_start = asyncio.create_task(self._start_worker(), name="musetalk-start")
+            self._worker_start = asyncio.create_task(
+                self._start_worker(), name=f"{self.engine}-start"
+            )
             # Every waiter may have been cancelled by the time this fails;
             # retrieve the exception so asyncio does not log it as unhandled.
             self._worker_start.add_done_callback(lambda t: t.cancelled() or t.exception())
@@ -261,11 +312,56 @@ class AvatarAnimator:
         self._worker_proc = proc
         return proc
 
-    async def _spawn_worker(self) -> asyncio.subprocess.Process:
-        musetalk_dir: Path = self._musetalk_dir  # type: ignore[assignment]
-        worker_script = self._resolve_worker_script(musetalk_dir)
+    def _worker_launch(self) -> tuple[list[str], Path, dict, int]:
+        """
+        How to start this engine's worker: its command line, its working
+        directory, the config line it is sent, and how many seconds its
+        models may take to load.
+        """
+        if self.engine == "flashhead":
+            flashhead_dir: Path = self._flashhead_dir  # type: ignore[assignment]
+            script = Path(__file__).resolve().parent.parent.parent / "flashhead_worker.py"
+            init = {
+                "ckpt_dir": str(flashhead_dir / "models" / "SoulX-FlashHead-1_3B"),
+                "wav2vec_dir": str(flashhead_dir / "models" / "wav2vec2-base-960h"),
+                "model_type": "lite",
+            }
+            # Loading includes torch.compile, which takes minutes by itself.
+            argv = [str(self._flashhead_python(flashhead_dir)), str(script)]
+            return argv, flashhead_dir, init, 900
 
-        logger.info("Starting persistent MuseTalk worker (loading models once)…")
+        musetalk_dir: Path = self._musetalk_dir  # type: ignore[assignment]
+        weights = musetalk_dir / "models"
+        restore_model = Path(settings.FACE_RESTORE_MODEL)
+        init = {
+            "unet_model_path": str(weights / "musetalkV15" / "unet.pth"),
+            "unet_config": str(weights / "musetalkV15" / "musetalk.json"),
+            "whisper_dir": str(weights / "whisper"),
+            "vae_type": str(weights / "sd-vae"),
+            # So the worker can optimise for GPU.
+            "use_float16": self.use_float16,
+            # Optional GFPGAN pass over each composited frame. The worker
+            # loads it once and degrades to plain output if the weights or
+            # the package are missing, so an unset or half-finished install
+            # costs nothing.
+            "face_restore": settings.FACE_RESTORE,
+            "face_restore_model": str(
+                restore_model if restore_model.is_absolute() else musetalk_dir / restore_model
+            ),
+        }
+        # GPU loads much faster (~60s) than CPU (~5-10 min first time). Bumped
+        # from 120s: cold-cache disk I/O for ~8.8GB of weights (UNet, VAE,
+        # Whisper, BiSeNet) right after a fresh worker spawn was measured
+        # timing out at 120s on this machine even on GPU.
+        load_timeout = 300 if self.device == "cuda" else 600
+        argv = [sys.executable, str(self._resolve_worker_script(musetalk_dir))]
+        return argv, musetalk_dir, init, load_timeout
+
+    async def _spawn_worker(self) -> asyncio.subprocess.Process:
+        name = self._worker_name
+        argv, workdir, init, model_load_timeout = self._worker_launch()
+
+        logger.info(f"Starting persistent {name} worker (loading models once)…")
         # stderr -> a file, NOT a pipe. The worker's model loading (tqdm progress,
         # HF "Loading weights" bars, library warnings) writes a lot of stderr
         # output; with stderr=PIPE and nobody ever draining it, the OS pipe
@@ -273,71 +369,39 @@ class AvatarAnimator:
         # its next stderr write — indefinitely, since nothing reads it. That
         # looked like "loading is just slow" but was actually a silent deadlock
         # that always ended in a timeout. File writes never block on a reader.
-        self._worker_stderr_path = musetalk_dir / "worker_stderr.log"
+        self._worker_stderr_path = workdir / "worker_stderr.log"
         stderr_file = open(self._worker_stderr_path, "ab")
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(worker_script),
+                *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=stderr_file,
-                cwd=str(musetalk_dir),
+                cwd=str(workdir),
                 env=self._worker_env,
             )
         finally:
             stderr_file.close()  # child has its own fd now; safe to close our handle
 
         try:
-            # Send init config — include float16 flag so worker can optimise for GPU
-            init_msg = (
-                json.dumps(
-                    {
-                        "unet_model_path": str(
-                            musetalk_dir / "models" / "musetalkV15" / "unet.pth"
-                        ),
-                        "unet_config": str(
-                            musetalk_dir / "models" / "musetalkV15" / "musetalk.json"
-                        ),
-                        "whisper_dir": str(musetalk_dir / "models" / "whisper"),
-                        "vae_type": str(musetalk_dir / "models" / "sd-vae"),
-                        "use_float16": self.use_float16,
-                        # Optional GFPGAN pass over each composited frame. The
-                        # worker loads it once and degrades to plain output if the
-                        # weights or the package are missing, so an unset or
-                        # half-finished install costs nothing.
-                        "face_restore": settings.FACE_RESTORE,
-                        "face_restore_model": str(
-                            Path(settings.FACE_RESTORE_MODEL)
-                            if Path(settings.FACE_RESTORE_MODEL).is_absolute()
-                            else musetalk_dir / settings.FACE_RESTORE_MODEL
-                        ),
-                    }
-                )
-                + "\n"
-            )
+            init_msg = json.dumps(init) + "\n"
             proc.stdin.write(init_msg.encode())
             await proc.stdin.drain()
 
-            # Wait for READY — GPU loads much faster (~60s) vs CPU (~5-10 min first
-            # time). Bumped from 120s: cold-cache disk I/O for ~8.8GB of weights
-            # (UNet, VAE, Whisper, BiSeNet) right after a fresh worker spawn was
-            # measured timing out at 120s on this machine even on GPU.
-            model_load_timeout = 300 if self.device == "cuda" else 600
             logger.info(
                 f"Waiting for worker to finish loading models (timeout={model_load_timeout}s)…"
             )
             try:
                 await asyncio.wait_for(self._await_ready(proc), timeout=model_load_timeout)
             except asyncio.TimeoutError:
-                raise RuntimeError("MuseTalk worker timed out while loading models") from None
+                raise RuntimeError(f"{name} worker timed out while loading models") from None
         except BaseException:
             # Includes cancellation at shutdown: never leave the child behind.
             if proc.returncode is None:
                 proc.kill()
             raise
 
-        logger.info("MuseTalk worker ready — models loaded")
+        logger.info(f"{name} worker ready — models loaded")
         return proc
 
     async def _await_ready(self, proc: asyncio.subprocess.Process) -> None:
@@ -358,7 +422,7 @@ class AvatarAnimator:
                     except OSError:
                         pass
                 raise RuntimeError(
-                    f"MuseTalk worker exited while loading models. stderr (tail):\n{stderr_out}"
+                    f"{self._worker_name} worker exited while loading models. stderr (tail):\n{stderr_out}"
                 )
             if line.decode(errors="replace").strip() == "READY":
                 return
@@ -395,7 +459,7 @@ class AvatarAnimator:
                 continue
             if result.get("id") != job_id:
                 if result.get("status") != "frames":
-                    logger.info("Discarding result of an abandoned MuseTalk job")
+                    logger.info("Discarding result of an abandoned lip-sync job")
                 continue
             if result["status"] != "frames":
                 return result
@@ -415,7 +479,7 @@ class AvatarAnimator:
                 # not the job's: stop handing frames over, but keep reading —
                 # leaving here would abandon the result line in the pipe for
                 # the next job to trip over.
-                logger.info(f"Frame delivery stopped for a MuseTalk job: {e!r}")
+                logger.info(f"Frame delivery stopped for a lip-sync job: {e!r}")
                 deliver = False
                 if progress is not None:
                     progress["delivery_failed"] = e
@@ -474,7 +538,7 @@ class AvatarAnimator:
             except (BrokenPipeError, ConnectionResetError, OSError) as e:
                 _kill(proc)
                 self._worker_proc = None
-                raise RuntimeError(f"MuseTalk worker pipe is dead: {e}") from e
+                raise RuntimeError(f"{self._worker_name} worker pipe is dead: {e}") from e
 
             # GPU: expect ~5-15s per sentence; CPU: up to 5 min
             infer_timeout = 60 if self.device == "cuda" else 300
@@ -495,13 +559,17 @@ class AvatarAnimator:
             except asyncio.TimeoutError:
                 _kill(proc)
                 self._worker_proc = None
-                raise RuntimeError(f"MuseTalk inference timed out after {infer_timeout}s") from None
+                raise RuntimeError(
+                    f"{self._worker_name} inference timed out after {infer_timeout}s"
+                ) from None
             except EOFError:
                 # Worker exited mid-job. Reset so the next call respawns
                 # instead of erroring on a half-dead process.
                 _kill(proc)
                 self._worker_proc = None
-                raise RuntimeError("MuseTalk worker exited before returning a result") from None
+                raise RuntimeError(
+                    f"{self._worker_name} worker exited before returning a result"
+                ) from None
             finally:
                 if frames_dir is not None:
                     # Whatever the outcome. Batches the worker announced but
@@ -512,7 +580,9 @@ class AvatarAnimator:
             if result["status"] != "ok":
                 raise RuntimeError(result.get("msg", "Unknown worker error"))
             if not Path(output_path).is_file():
-                raise RuntimeError("MuseTalk worker reported success but wrote no video")
+                raise RuntimeError(
+                    f"{self._worker_name} worker reported success but wrote no video"
+                )
 
             await self._note_throughput(audio_path, sent_at, progress)
             return output_path
@@ -566,12 +636,12 @@ class AvatarAnimator:
         try:
             if not self._initialised:
                 await self.initialize()
-            if self.engine != "musetalk" or self.device != "cuda":
+            if self.engine not in WORKER_ENGINES or self.device != "cuda":
                 return
             async with self._worker_lock:
                 await self._ensure_worker()
         except Exception as e:
-            logger.warning(f"MuseTalk warm-up failed: {e}")
+            logger.warning(f"{self._worker_name} warm-up failed: {e}")
 
     async def shutdown(self) -> None:
         """Stop the worker process. Called at application shutdown."""
@@ -627,6 +697,10 @@ class AvatarAnimator:
                 return await self._animate_musetalk(
                     avatar_image_path, audio_path, output_path, on_frames
                 )
+            elif self.engine == "flashhead":
+                return await self._worker_infer(
+                    avatar_image_path, audio_path, output_path, None, on_frames
+                )
             elif self.engine == "liveavatar":
                 return await self._animate_liveavatar(avatar_image_path, audio_path, output_path)
             else:
@@ -645,7 +719,7 @@ class AvatarAnimator:
 
         Answered from what is already known, without starting a worker or
         asking one: the simple engine (configured, or settled on because the
-        lip-sync engine is not installed), or MuseTalk inside the cool-off
+        lip-sync engine is not installed), or its worker inside the cool-off
         after a failed start, when _ensure_worker refuses without trying.
         False whenever lip-sync might still happen, including a worker that
         has not been started yet or is loading — and a running worker whose
@@ -655,7 +729,7 @@ class AvatarAnimator:
             await self.initialize()
         if self.engine == "simple":
             return True
-        if self.engine != "musetalk":
+        if self.engine not in WORKER_ENGINES:
             return False
         if self._worker_proc is not None and self._worker_proc.returncode is None:
             return False

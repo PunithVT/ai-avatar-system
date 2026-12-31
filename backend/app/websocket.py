@@ -20,7 +20,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from app.config import settings
 from app.media_safety import RecordingTooLong, UndecodableRecording
 from app.schemas import MAX_TEXT_INPUT_LEN
-from app.services.animator import avatar_animator
+from app.services.animator import WORKER_ENGINES, avatar_animator
 from app.services.llm import (
     DEFAULT_SYSTEM_PROMPT,
     SPOKEN_OUTPUT_RULES,
@@ -1142,7 +1142,7 @@ class ConnectionManager:
             handle.abort()
             raise
 
-        lip_synced = report.get("engine") == "musetalk"
+        lip_synced = report.get("engine") in WORKER_ENGINES
         if not handle.frames_pushed or (not lip_synced and not handle.appended):
             # Nothing of it has been heard: the engine made the still image
             # after all, or made frames that were only being held.

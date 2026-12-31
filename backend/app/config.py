@@ -107,12 +107,27 @@ class Settings(BaseSettings):
 
     # Avatar Engine
     #   musetalk   — default. Persistent worker, ~30 FPS on a 16-24 GB GPU.
+    #   flashhead  — SoulX-FlashHead Lite. Moves the whole head, not only the
+    #                mouth, in about 9 GB of VRAM. NVIDIA GPU only, and part of
+    #                its weights may not be used commercially. See
+    #                FLASHHEAD_PATH below.
     #   liveavatar — Alibaba LiveAvatar (Wan2.2-S2V-14B + LoRA). Higher fidelity
     #                and unbounded clip length, but needs 48 GB VRAM with FP8 /
     #                80 GB without, and its inference script loads the 14B model
     #                per invocation. See LIVEAVATAR_PATH below.
     #   simple     — ffmpeg static image + audio, no lip-sync. CPU, instant.
-    AVATAR_ENGINE: str = "musetalk"  # musetalk, liveavatar, simple
+    AVATAR_ENGINE: str = "musetalk"  # musetalk, flashhead, liveavatar, simple
+
+    # FlashHead. Only consulted when AVATAR_ENGINE=flashhead. Installed by
+    # scripts/setup_flashhead.sh into a virtualenv of its own inside this
+    # directory, because it needs torch 2.7 and MuseTalk needs 2.2.
+    #
+    # Licence: the Lite model decodes with the LTX-Video 0.9 VAE, whose own
+    # licence appears to limit it to research. Settle that before using this
+    # engine in anything commercial. See README -> FlashHead.
+    FLASHHEAD_PATH: str = "models/SoulX-FlashHead"
+    # Interpreter to run it with; empty means venv/bin/python in there.
+    FLASHHEAD_PYTHON: str = ""
 
     # LiveAvatar. Only consulted when AVATAR_ENGINE=liveavatar.
     #
@@ -137,7 +152,8 @@ class Settings(BaseSettings):
     AVATAR_FPS: int = 25
     # Lip-sync frames onto the WebRTC stream as they are generated, instead
     # of after the whole sentence has been rendered, encoded to MP4 and
-    # decoded again. Only with MEDIA_TRANSPORT=webrtc and the musetalk engine.
+    # decoded again. Only with MEDIA_TRANSPORT=webrtc and a worker
+    # engine (musetalk or flashhead).
     #
     # What it buys is the wait before each sentence's first frame: one batch
     # of frames instead of all of them plus an encode and a decode. What it
