@@ -358,7 +358,7 @@ class Settings(BaseSettings):
     # Generated video clips are one spoken sentence each and are useless once
     # played — the transcript is the record. The daily cleanup deletes clips
     # older than this from LOCAL storage. On S3, set a lifecycle rule on the
-    # videos/ prefix instead (infrastructure/main.tf does). 0 keeps them forever.
+    # videos/ prefix instead. 0 keeps them forever.
     MEDIA_RETENTION_HOURS: int = 24
 
     # Rate Limiting

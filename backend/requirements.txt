@@ -45,11 +45,10 @@ aioboto3==15.5.0
 websockets==17.4
 # WebRTC media delivery (MEDIA_TRANSPORT=webrtc; off by default). Pure-Python
 # stack; shares PyAV with faster-whisper and resolves to the same version.
-aiortc==1.16.0
-# Transitive, capped: with cryptography 51 aiortc 1.16's DTLS handshake never
-# completes, so every stream connects its network path and then times out.
-# aiortc 1.18 works with 51 — drop this line together with that upgrade.
-cryptography>=50.0.2,<51
+aiortc==1.18.1
+# Transitive, capped at the major version tested with aiortc: 51 stalled the
+# DTLS handshake of 1.16, so every stream timed out. Raise the two together.
+cryptography>=51.0.1,<52
 # Voice-agent framework. Used for its turn-taking components — Silero voice
 # activity detection and the Smart Turn end-of-turn model — rather than
 # re-implementing them. Installing it is what moved numpy (1.26.3 → 1.26.4),

@@ -1289,7 +1289,7 @@ class ConnectionManager:
                 # still coming up has been waiting for this.
                 await self._mic_start(session_id)
         elif state in ("failed", "closed", "disconnected"):
-            # "disconnected" can recover in a browser, but aiortc 1.16 never
+            # "disconnected" can recover in a browser, but aiortc (1.18) never
             # reports it (its connectionState goes straight to "failed"), so
             # it is listed for a version that does — and treated like a
             # failure, with no grace period: a clip put on a stream nobody is

@@ -225,9 +225,6 @@ ai-avatar-system/
 │   └── store/                  # Zustand global state
 ├── nginx/
 │   └── nginx.conf              # Reverse proxy (HTTP → backend/frontend, WebSocket)
-├── infrastructure/
-│   ├── main.tf                 # AWS Terraform (ECS, RDS, ElastiCache, S3, CloudFront)
-│   └── variables.tf
 ├── scripts/
 │   ├── generate_secrets.sh     # Fill in the signing keys in .env / .env.prod
 │   ├── seed_demo.py            # Create three demo avatars
@@ -238,7 +235,6 @@ ai-avatar-system/
 ├── docker-compose.gpu.yml      # Development on an NVIDIA GPU (optional)
 ├── docker-compose.prod.yml     # Production additions (GPU, model + upload mounts, logging)
 ├── start.sh                    # One-command local start (./start.sh --help)
-├── deploy.sh                   # ECR push + Terraform deploy (ECS path)
 ├── .env.example                # Development env template
 └── .env.prod.example           # Production env template
 ```
@@ -519,17 +515,6 @@ print('VRAM:', round(torch.cuda.get_device_properties(0).total_memory/1024**3,1)
 
 # Live GPU utilisation
 docker exec avatar-backend nvidia-smi
-```
-
-### AWS Terraform (ECS Path)
-
-For a fully managed ECS deployment with RDS + ElastiCache + CloudFront:
-
-```bash
-cd infrastructure
-terraform init
-terraform apply -var="environment=production"
-bash deploy.sh production
 ```
 
 ---
