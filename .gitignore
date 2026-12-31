@@ -74,14 +74,6 @@ backend/uploads/
 postgres_data/
 redis_data/
 
-# Terraform
-infrastructure/.terraform/
-infrastructure/*.tfstate
-infrastructure/*.tfstate.backup
-infrastructure/*.tfvars
-infrastructure/.terraform.lock.hcl
-
-
 # Logs
 *.log
 logs/
