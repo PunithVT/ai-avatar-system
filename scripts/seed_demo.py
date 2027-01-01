@@ -193,7 +193,27 @@ def main() -> int:
         sign_in(s, args.api, email, password)
         print(f"Signed in as {email}")
 
-    existing = {a["name"] for a in s.get(f"{args.api}/api/v1/avatars/", timeout=15).json()}
+    list_resp = s.get(f"{args.api}/api/v1/avatars/", timeout=15)
+    if list_resp.status_code in (401, 403):
+        try:
+            err_body = list_resp.json()
+            detail = (
+                err_body.get("detail", list_resp.text[:300])
+                if isinstance(err_body, dict)
+                else list_resp.text[:300]
+            )
+        except ValueError:
+            detail = list_resp.text[:300]
+        sys.exit(f"Could not authenticate ({list_resp.status_code}): {detail}")
+    if list_resp.status_code != 200:
+        sys.exit(f"Could not list avatars: {list_resp.status_code} {list_resp.text[:300]}")
+    try:
+        avatars = list_resp.json()
+    except ValueError as e:
+        sys.exit(f"Could not parse avatars response as JSON: {e}")
+    if not isinstance(avatars, list):
+        sys.exit(f"Unexpected avatars response (expected list): {type(avatars).__name__}")
+    existing = {a["name"] for a in avatars}
 
     for spec in DEMO_AVATARS:
         name = spec["name"]
