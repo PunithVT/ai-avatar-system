@@ -101,6 +101,8 @@ class AvatarResponse(AvatarBase):
     user_id: str
     image_url: str
     thumbnail_url: Optional[str] = None
+    # A moving avatar's listening clip, to loop while it is not speaking.
+    idle_video_url: Optional[str] = None
     status: str
     voice_id: Optional[str] = None
     avatar_metadata: Optional[Dict[str, Any]] = Field(None, alias="avatar_metadata")

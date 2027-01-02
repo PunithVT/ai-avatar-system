@@ -26,9 +26,10 @@ import math
 import os
 import time
 from collections import deque
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from app.config import settings
+from app.services.motion import Motion, MotionPlayer
 
 logger = logging.getLogger(__name__)
 
@@ -200,37 +201,43 @@ def media_descriptor() -> dict:
 # ── decoding ────────────────────────────────────────────────────────────────
 
 
-def _fit_square(frame: "av.VideoFrame", size: int) -> "np.ndarray":
-    """
-    `frame` as packed yuv420p planes, scaled to fit size x size with its
-    aspect ratio kept and the remainder black.
-    """
-    scale = min(size / frame.width, size / frame.height)
-    # yuv420p halves the chroma planes, so both dimensions must be even.
-    w = min(size, max(2, round(frame.width * scale) & ~1))
-    h = min(size, max(2, round(frame.height * scale) & ~1))
-    src = frame.reformat(width=w, height=h, format="yuv420p").to_ndarray().reshape(-1)
-    if w == size and h == size:
-        return src.reshape(size * 3 // 2, size)
+# The picture's dimensions: one number for the square a still avatar is shown
+# in, or (width, height) for a moving avatar, which keeps its own shape.
+Size = Union[int, tuple[int, int]]
 
-    canvas = np.empty(size * size * 3 // 2, np.uint8)
-    half, luma = size // 2, size * size
-    y = canvas[:luma].reshape(size, size)
-    u = canvas[luma : luma + half * half].reshape(half, half)
-    v = canvas[luma + half * half :].reshape(half, half)
+
+def _fit_square(frame: "av.VideoFrame", size: Size) -> "np.ndarray":
+    """
+    `frame` as packed yuv420p planes, scaled to fit `size` with its aspect
+    ratio kept and the remainder black.
+    """
+    width, height = (size, size) if isinstance(size, int) else size
+    scale = min(width / frame.width, height / frame.height)
+    # yuv420p halves the chroma planes, so both dimensions must be even.
+    w = min(width, max(2, round(frame.width * scale) & ~1))
+    h = min(height, max(2, round(frame.height * scale) & ~1))
+    src = frame.reformat(width=w, height=h, format="yuv420p").to_ndarray().reshape(-1)
+    if w == width and h == height:
+        return src.reshape(height * 3 // 2, width)
+
+    canvas = np.empty(width * height * 3 // 2, np.uint8)
+    luma, chroma = width * height, (width // 2) * (height // 2)
+    y = canvas[:luma].reshape(height, width)
+    u = canvas[luma : luma + chroma].reshape(height // 2, width // 2)
+    v = canvas[luma + chroma :].reshape(height // 2, width // 2)
     y[:] = 16  # video-range black
     u[:] = 128
     v[:] = 128
     # Even offsets keep the chroma samples aligned with their luma.
-    ox, oy = ((size - w) // 2) & ~1, ((size - h) // 2) & ~1
+    ox, oy = ((width - w) // 2) & ~1, ((height - h) // 2) & ~1
     hw, hh = w // 2, h // 2
     y[oy : oy + h, ox : ox + w] = src[: w * h].reshape(h, w)
     u[oy // 2 : oy // 2 + hh, ox // 2 : ox // 2 + hw] = src[w * h : w * h + hw * hh].reshape(hh, hw)
     v[oy // 2 : oy // 2 + hh, ox // 2 : ox // 2 + hw] = src[w * h + hw * hh :].reshape(hh, hw)
-    return canvas.reshape(size * 3 // 2, size)
+    return canvas.reshape(height * 3 // 2, width)
 
 
-def load_idle_frame(image_path: str, size: int) -> "np.ndarray":
+def load_idle_frame(image_path: str, size: Size) -> "np.ndarray":
     """The avatar still as the frame shown whenever nothing is queued. Blocking."""
     with av.open(image_path) as container:
         for frame in container.decode(video=0):
@@ -240,7 +247,7 @@ def load_idle_frame(image_path: str, size: int) -> "np.ndarray":
 
 def decode_clip(
     path: str,
-    size: int,
+    size: Size,
     fps: int,
     idle: "np.ndarray",
     max_seconds: float = MAX_CLIP_SECONDS,
@@ -426,7 +433,8 @@ class AvatarVideoTrack(_PacedTrack):
             index = await self._wait_turn()
             # Looked at AFTER the wait, so a flush or a clip that lands
             # during the sleep is honoured by this very slot.
-            if stream._video:
+            if stream._video or stream._player is not None:
+                # Something to say, or an avatar that moves while it listens.
                 self._idle_slots = 0
                 break
             self._idle_slots += 1
@@ -500,7 +508,7 @@ class _QueuedClip:
         self.handle: Optional["ProgressiveClip"] = None
 
 
-def bgr_frames_to_stream(batch: "np.ndarray", size: int) -> list:
+def bgr_frames_to_stream(batch: "np.ndarray", size: Size) -> list:
     """
     A batch of (n, H, W, 3) uint8 BGR pictures as stream frames — the same
     fit-to-square yuv420p frames decode_clip produces. Blocking.
@@ -509,6 +517,15 @@ def bgr_frames_to_stream(batch: "np.ndarray", size: int) -> list:
         _fit_square(av.VideoFrame.from_ndarray(np.ascontiguousarray(picture), format="bgr24"), size)
         for picture in batch
     ]
+
+
+class _Posed:
+    """A queued frame and where in the avatar's talking clip it comes from."""
+
+    __slots__ = ("pixels", "pose")
+
+    def __init__(self, pixels: "np.ndarray", pose: int) -> None:
+        self.pixels, self.pose = pixels, pose
 
 
 class ProgressiveClip:
@@ -538,8 +555,11 @@ class ProgressiveClip:
         expected_frames: int,
         token: Any,
         buffer_all: bool,
+        pose: Optional[int] = None,
     ) -> None:
         self._stream = stream
+        # Where in a moving avatar's talking clip the next frame sits.
+        self._pose = pose
         self._samples = samples
         self._cursor = 0
         self._generation = stream._generation
@@ -592,7 +612,9 @@ class ProgressiveClip:
             record.handle = self
             stream._clips.append(record)
             self._record = record
-        self._cursor += stream._append(frames, piece, clip=self._record)
+        self._cursor += stream._append(frames, piece, clip=self._record, pose=self._pose)
+        if self._pose is not None:
+            self._pose += len(frames)
         self.appended = True
 
     async def finish(self) -> None:
@@ -615,6 +637,7 @@ class ProgressiveClip:
             # Sound with no frame under it: the idle picture for as long as
             # it runs, as for a clip that is sound only.
             tail = [stream._idle] * math.ceil(len(left) / stream._samples_per_frame)
+            self._pose = None
             self._queue(tail)
         self.done = True
         if self._record is not None:
@@ -686,9 +709,10 @@ class AvatarStream:
         self,
         idle_frame: "np.ndarray",
         *,
-        size: int,
+        size: Size,
         fps: int,
         max_queue_seconds: float = MAX_QUEUE_SECONDS,
+        motion: Optional[Motion] = None,
     ) -> None:
         if not WEBRTC_AVAILABLE:
             raise RuntimeError("aiortc is not installed")
@@ -702,7 +726,13 @@ class AvatarStream:
         self.accept_mic = False
         self._remote_audio: Any = None
 
+        # For a moving avatar this exact object in the queue stands for
+        # "whatever the avatar does when it is not speaking".
         self._idle = idle_frame
+        self._player = MotionPlayer(motion) if motion is not None else None
+        # Where in the talking clip the sentence after the last one queued
+        # should begin, so that gestures run on from one to the next.
+        self._pose_after = 0
         self._silence = np.zeros(AUDIO_FRAME_SAMPLES, np.int16)
         self._samples_per_frame = fractions.Fraction(AUDIO_RATE, fps)
         self._max_queue_seconds = max_queue_seconds
@@ -754,13 +784,36 @@ class AvatarStream:
         size: Optional[int] = None,
         fps: Optional[int] = None,
         max_queue_seconds: float = MAX_QUEUE_SECONDS,
+        motion: Optional[Motion] = None,
     ) -> "AvatarStream":
-        """Build a stream whose idle picture is the image at `image_path`."""
+        """
+        Build a stream whose idle picture is the image at `image_path` — or,
+        with `motion`, the avatar's own footage at the footage's size.
+        """
         # Even, because yuv420p has half-size chroma planes.
         size = max(2, int(size or settings.AVATAR_RESOLUTION) & ~1)
         fps = max(1, int(fps or settings.AVATAR_FPS))
+        if motion is not None:
+            return cls(
+                motion.listening[0],
+                size=motion.size,
+                fps=fps,
+                max_queue_seconds=max_queue_seconds,
+                motion=motion,
+            )
         idle = await asyncio.to_thread(load_idle_frame, image_path, size)
         return cls(idle, size=size, fps=fps, max_queue_seconds=max_queue_seconds)
+
+    def next_pose(self) -> Optional[int]:
+        """
+        Where in a moving avatar's talking clip the next sentence should
+        begin: after the one before it, if that is still to be heard out, and
+        otherwise from the top, where the hands are at rest. None for an
+        avatar that does not move.
+        """
+        if self._player is None:
+            return None
+        return self._pose_after if self._video else 0
 
     # ── state ────────────────────────────────────────────────────────────
 
@@ -928,7 +981,9 @@ class AvatarStream:
         if generation != self._generation:
             raise ClipDropped()
 
-    async def enqueue_clip(self, path: str, token: Any = None) -> int:
+    async def enqueue_clip(
+        self, path: str, token: Any = None, *, pose: Optional[int] = None
+    ) -> int:
         """
         Put a clip on the stream, after whatever is already queued. Returns
         its duration in milliseconds. From then on `token` is accounted for
@@ -939,9 +994,11 @@ class AvatarStream:
         if the stream is finished or its queue has stopped draining; and
         whatever the decoder raised if the file cannot be read. In every one
         of those cases nothing of the clip was queued.
+
+        `pose` is the next_pose() the clip was rendered from, if it was.
         """
         return await self._enqueue(
-            functools.partial(decode_clip, path, self.size, self.fps, self._idle), token
+            functools.partial(decode_clip, path, self.size, self.fps, self._idle), token, pose
         )
 
     async def enqueue_audio(
@@ -968,7 +1025,12 @@ class AvatarStream:
         return await self._enqueue(decode, token)
 
     async def begin_clip(
-        self, audio_path: str, token: Any = None, *, buffer_all: bool = False
+        self,
+        audio_path: str,
+        token: Any = None,
+        *,
+        buffer_all: bool = False,
+        pose: Optional[int] = None,
     ) -> ProgressiveClip:
         """
         Start a clip whose picture will arrive in batches (ProgressiveClip).
@@ -981,11 +1043,13 @@ class AvatarStream:
             decode_clip, os.fspath(audio_path), self.size, self.fps, self._idle, audio_only=True
         )
         self._check_current(generation)
-        clip = ProgressiveClip(self, samples, len(frames), token, buffer_all)
+        clip = ProgressiveClip(self, samples, len(frames), token, buffer_all, pose)
         clip._generation = generation
         return clip
 
-    async def _enqueue(self, decode: Callable[[], tuple], token: Any) -> int:
+    async def _enqueue(
+        self, decode: Callable[[], tuple], token: Any, pose: Optional[int] = None
+    ) -> int:
         """Wait for room, run `decode` in a thread, queue what it returns."""
         generation = self._generation
         await self._wait_for_room(generation)
@@ -995,7 +1059,7 @@ class AvatarStream:
         # decode must win. From this line to the end of _append there is no
         # await.
         self._check_current(generation)
-        self._append(frames, samples, token)
+        self._append(frames, samples, token, pose=pose)
         return round(len(frames) * 1000 / self.fps)
 
     async def _wait_for_room(self, generation: int) -> None:
@@ -1027,6 +1091,7 @@ class AvatarStream:
         token: Any = None,
         *,
         clip: Optional[_QueuedClip] = None,
+        pose: Optional[int] = None,
     ) -> int:
         """
         Queue `frames` with `samples` under them. With `clip`, they extend
@@ -1075,7 +1140,12 @@ class AvatarStream:
         elif want > len(samples):
             samples = np.concatenate([samples, np.zeros(want - len(samples), np.int16)])
 
-        self._video.extend(frames)
+        if self._player is None or pose is None:
+            self._video.extend(frames)
+        else:
+            n = len(self._player.motion.talking)
+            self._video.extend(_Posed(f, (pose + i) % n) for i, f in enumerate(frames))
+            self._pose_after = (pose + len(frames)) % n
         self._video_in += len(frames)
         self._push_audio(samples)
         if clip is None:
@@ -1092,12 +1162,19 @@ class AvatarStream:
             self._audio_in += len(samples)
 
     def _take_video(self) -> "np.ndarray":
+        player = self._player
         if not self._video:
-            return self._idle
+            return self._idle if player is None else player.idle()
         pixels = self._video.popleft()
         self._video_out += 1
         self._after_take()
-        return pixels
+        if player is None:
+            return pixels
+        if pixels is self._idle:
+            return player.idle()
+        if isinstance(pixels, _Posed):
+            return player.spoken(pixels.pixels, pixels.pose)
+        return player.spoken(pixels, None)
 
     def _take_audio(self) -> "np.ndarray":
         if not self._audio_samples:

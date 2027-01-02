@@ -599,6 +599,36 @@ Switching back is one setting: `AVATAR_ENGINE=musetalk`.
 
 ---
 
+## 🧍 Moving Avatars (optional)
+
+By default an avatar is one still picture and only its mouth moves. Give it two
+short videos of itself and it moves like a person: it listens while idle, and
+gestures while it speaks.
+
+| Clip | What it shows |
+|---|---|
+| `listening` | Standing quietly, blinking, hands at rest. Loops while nothing is said |
+| `talking` | Gesturing, lips nearly closed. MuseTalk replaces the mouth; the rest is this footage |
+
+```bash
+curl -X PUT "$API/api/v1/avatars/$AVATAR_ID/motion" -H "Authorization: Bearer $TOKEN" \
+  -F listening=@listening.mp4 -F talking=@talking.mp4
+```
+
+**Both clips must begin and end in the same pose**, or every loop and every
+start of a reply shows a jump. Keep the face visible and turned to the camera
+throughout. Clips may be 1–20 seconds and 12 MB each; they are stored without
+sound at `AVATAR_MOTION_HEIGHT` (768). `DELETE` on the same address goes back to
+the still picture.
+
+It needs `AVATAR_ENGINE=musetalk` on a GPU, and is meant for the
+[live stream](#-live-stream-webrtc-optional) with `LIPSYNC_PROGRESSIVE=true`,
+where gestures run on from one sentence to the next. The first use of a talking
+clip finds the face in every frame of it, which takes a while; the result is
+kept on disk. There is no upload screen for the clips yet.
+
+---
+
 ## 🔍 Face Restoration (optional)
 
 MuseTalk regenerates the mouth region at **256×256** and the worker scales it
@@ -912,6 +942,8 @@ POST   /api/v1/avatars/upload        Upload photo (multipart: file + name)
 GET    /api/v1/avatars/              List avatars
 DELETE /api/v1/avatars/{id}          Delete avatar
 PUT    /api/v1/avatars/{id}/voice    Assign voice to avatar
+PUT    /api/v1/avatars/{id}/motion   Make it move (multipart: listening + talking clips)
+DELETE /api/v1/avatars/{id}/motion   Back to the still picture
 ```
 
 ### Sessions & Messages
