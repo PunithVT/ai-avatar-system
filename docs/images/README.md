@@ -3,7 +3,7 @@
 | File | What it shows |
 |---|---|
 | `chat.webp`, `home.webp`, `avatars.webp`, `voice.webp`, `history.webp`, `settings.webp` | Screenshots of the real app |
-| `lipsync-demo.gif` | The still that was uploaded beside frames the lip-sync pipeline generated from it |
+| `lipsync-demo.gif`, `moving-avatar-demo.mp4` | A moving avatar speaking a sentence, without and with sound |
 
 Everything here is real output: the screenshots are of the app running against
 a real backend, and the lip-sync frames are unedited output of this
@@ -13,8 +13,8 @@ README is a promise the software has to keep.
 ## Whose face
 
 Only publish a face you have the right to publish. The screenshots use the
-*Mona Lisa* (public domain). The lip-sync demo uses a sample face that ships
-with the [MuseTalk](https://github.com/TMElyralab/MuseTalk) project (MIT).
+*Mona Lisa* (public domain). The lip-sync demo shows nobody: the
+presenter and her clip were generated with FLUX.2 and LTX-2.5.
 MuseTalk is trained on photographs, so a painting makes a poor lip-sync demo
 even though it works fine as an avatar.
 
@@ -42,11 +42,13 @@ are overridable.
 
 ## Remaking the lip-sync demo
 
-Generate a clip with the real engine (`AVATAR_ENGINE=musetalk`; a GPU does it
-in seconds, a CPU takes a few minutes), then place it beside the source still:
+Give an avatar its two clips (main README, "Moving Avatars"), have the real
+engine speak a sentence over them (`AVATAR_ENGINE=musetalk`; seconds on a GPU, about
+half an hour on a CPU), and turn the resulting `clip.mp4` into both files:
 
 ```bash
-ffmpeg -y -i still.png -i clip.mp4 -filter_complex \
-  "[0:v]scale=320:-2[a];[1:v]scale=320:-2,fps=25[b];[a][b]hstack,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" \
+ffmpeg -y -i clip.mp4 -c copy -movflags +faststart docs/images/moving-avatar-demo.mp4
+ffmpeg -y -i clip.mp4 -filter_complex \
+  "hqdn3d=2:2:6:6,fps=12.5,scale=360:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
   -loop 0 docs/images/lipsync-demo.gif
 ```
