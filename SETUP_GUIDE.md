@@ -198,7 +198,7 @@ ANTHROPIC_API_KEY=your_key_here
 **Use OpenAI**:
 ```env
 LLM_PROVIDER=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 OPENAI_API_KEY=your_key_here
 ```
 

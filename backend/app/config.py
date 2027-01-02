@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     # spoken conversation), claude-opus-5-5 (most capable Opus, slower to the
     # first word), claude-haiku-5-5 (fastest and cheapest). Older models still
     # work; llm.py sends each generation the parameters it accepts.
-    # OpenAI users should override LLM_MODEL via .env (e.g. gpt-4o).
+    # OpenAI users should override LLM_MODEL via .env (e.g. gpt-6-luna).
     # "ollama" runs fully local & free: set LLM_MODEL to e.g. llama3.1 and
     # optionally OPENAI_BASE_URL (defaults to http://localhost:11434/v1).
     LLM_PROVIDER: str = "anthropic"  # anthropic, openai, ollama
