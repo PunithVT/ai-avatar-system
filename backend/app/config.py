@@ -150,6 +150,12 @@ class Settings(BaseSettings):
     LIVEAVATAR_TIMEOUT_SECS: int = 1800
     AVATAR_RESOLUTION: int = 512
     AVATAR_FPS: int = 25
+    # Moving avatars (see services/motion.py): clips are scaled down to this
+    # height and may be this long. Both set the memory a live session's
+    # avatar takes, which is frames held decoded: 20 s at 768 px tall and 2:3
+    # is about 300 MB here and twice that in the lip-sync worker.
+    AVATAR_MOTION_HEIGHT: int = 768
+    AVATAR_MOTION_MAX_SECONDS: int = 20
     # Lip-sync frames onto the WebRTC stream as they are generated, instead
     # of after the whole sentence has been rendered, encoded to MP4 and
     # decoded again. Only with MEDIA_TRANSPORT=webrtc and a worker
@@ -421,6 +427,8 @@ class Settings(BaseSettings):
     # Voice samples are 10-60 s of audio, so they need more headroom than a
     # still image. Enforced the same way, while streaming the body.
     MAX_VOICE_UPLOAD_SIZE: int = 20971520  # 20MB
+    # Each of a moving avatar's two clips. nginx takes 25 MB for the request.
+    MAX_MOTION_UPLOAD_SIZE: int = 12582912  # 12MB
 
     # Monitoring
     SENTRY_DSN: Optional[str] = None
