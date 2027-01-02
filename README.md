@@ -13,14 +13,14 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Next.js-16-black?logo=next.js&style=flat-square" />
-  <img src="https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi&style=flat-square" />
-  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&style=flat-square" />
-  <img src="https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&style=flat-square" />
-  <img src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&style=flat-square" />
-  <img src="https://img.shields.io/badge/CUDA-11.8-76B900?logo=nvidia&style=flat-square" />
-  <img src="https://img.shields.io/badge/PostgreSQL-15-336791?logo=postgresql&style=flat-square" />
-  <img src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&style=flat-square" />
+  <img src="https://img.shields.io/badge/Next.js-16-black?logo=next.js&style=flat-square" alt="Next.js"/>
+  <img src="https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi&style=flat-square" alt="FastAPI"/>
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&style=flat-square" alt="Python"/>
+  <img src="https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&style=flat-square" alt="TypeScript"/>
+  <img src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&style=flat-square" alt="Docker"/>
+  <img src="https://img.shields.io/badge/CUDA-11.8-76B900?logo=nvidia&style=flat-square" alt="CUDA"/>
+  <img src="https://img.shields.io/badge/PostgreSQL-15-336791?logo=postgresql&style=flat-square" alt="PostgreSQL"/>
+  <img src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&style=flat-square" alt="Redis"/>
 </p>
 
 <p>
@@ -66,6 +66,7 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 **What makes AvatarAI different:**
 - 🎤 **Zero-shot voice cloning** — 10 seconds of audio is all you need (Chatterbox Multilingual). Optional, and [not in the same install as MuseTalk lip-sync](#-voice-cloning)
 - 🎭 **Any face, any language** — upload a JPEG, pick from 23 languages, start talking
+- 🙌 **Moving avatars** — give an avatar two short clips and it gestures while it talks and breathes while it listens ([how](#-moving-avatars-optional))
 - ⚡ **Token-streaming pipeline** — the LLM streams live tokens while TTS + lip-sync run per sentence; the first video chunk plays before the model finishes its reply
 - ✋ **Barge-in** — speak (or hit stop) mid-reply and the avatar yields instantly, like a real conversation
 - 🔒 **Local mode** — local storage, local Whisper, local LLM via Ollama, and a [local voice](#-voice-cloning) (`TTS_PROVIDER=supertonic`; the default voice is Microsoft's online Edge TTS)
@@ -1076,6 +1077,8 @@ pytest --cov=app --cov-report=html  # HTML coverage
 
 ## 📰 What's New
 
+- **2027-01** — first tagged release, v1.0.0 · moving avatars with gestures · a faster MuseTalk worker · GPT-6 support
+- **2026-12** — server-side voice turns with streaming speech-to-text · lip-sync shown while it is still rendering · SoulX-FlashHead engine (optional) · hardened media uploads
 - **2026-06** — Edge-TTS neural fallback chain · local LLMs via Ollama/vLLM · demo avatar seeding · prebuilt GHCR images · cascade-delete + WebM-STT + 429 fixes · SEO/metadata pass
 - **2026-05** — httpOnly-cookie auth (XSS-safe) · conversation resume from history · end-to-end WebSocket tests · perf indexes (migration 0002)
 - **2026-03** — Chatterbox Multilingual replaces XTTS v2 (23 languages) · MuseTalk persistent worker (models load once) · barge-in interruption · live token streaming
@@ -1196,7 +1199,7 @@ MIT © 2026 — see [LICENSE](LICENSE) for details.
 **If AvatarAI saves you time or inspires your project, please ⭐ star the repo.**
 
 <a href="https://github.com/PunithVT/ai-avatar-system/stargazers">
-  <img src="https://img.shields.io/github/stars/PunithVT/ai-avatar-system?style=social" />
+  <img src="https://img.shields.io/github/stars/PunithVT/ai-avatar-system?style=social" alt="GitHub stars"/>
 </a>
 
 <br/><br/>

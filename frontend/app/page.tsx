@@ -63,7 +63,7 @@ const FEATURES = [
   {
     icon: Brain,
     title: 'LLM-Powered Intelligence',
-    description: 'Claude & GPT-4 drive natural conversations with context-aware, cached prompts.',
+    description: 'Claude, GPT or a local model drive natural conversations with context-aware, cached prompts.',
   },
   {
     icon: AudioWaveform,
@@ -72,8 +72,8 @@ const FEATURES = [
   },
   {
     icon: Activity,
-    title: 'Lip-Sync Animation',
-    description: 'MuseTalk V1.5 produces photorealistic lip-sync video aligned to the spoken audio.',
+    title: 'Lip-Sync & Gestures',
+    description: 'MuseTalk V1.5 matches the lips to the speech. Add two short clips and the avatar gestures as it talks.',
   },
   {
     icon: Zap,

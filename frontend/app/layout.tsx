@@ -35,9 +35,8 @@ const FONT_VARS = [inter, urbanist, jetbrainsMono].map((f) => f.variable).join('
 const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'
 const SITE_TITLE = 'AvatarAI — Real-Time AI Avatar with Lip-Sync & Voice Cloning'
 const SITE_DESCRIPTION =
-  'Open-source AI talking avatar platform: upload a photo, clone a voice, and have ' +
-  'real-time conversations with photorealistic lip-sync video. Powered by Claude, ' +
-  'Whisper, Chatterbox TTS, and MuseTalk. Self-host everything.'
+  'Open-source AI avatars you can talk to in real time: lip-sync video, natural ' +
+  'gestures and voice cloning. Works with Claude, GPT or a local model.'
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -63,7 +62,7 @@ export const metadata: Metadata = {
     locale: 'en_US',
   },
   twitter: {
-    card: 'summary',
+    card: 'summary_large_image',
     title: SITE_TITLE,
     description: SITE_DESCRIPTION,
   },
@@ -89,6 +88,7 @@ const JSON_LD = {
   sameAs: ['https://github.com/PunithVT/ai-avatar-system'],
   featureList: [
     'Real-time lip-sync avatar video (MuseTalk)',
+    'Moving avatars with natural gestures and expressions',
     'Zero-shot voice cloning in 23 languages (Chatterbox)',
     'Streaming LLM conversations (Claude / GPT)',
     'Whisper speech-to-text',
