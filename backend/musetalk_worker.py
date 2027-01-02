@@ -14,9 +14,20 @@ Lifecycle:
            "id": ..., "image": ..., "audio": ...,
            "output": ..., "coord_cache": ...,
            "cancel_file": ...,   <- if this path appears, drop the job
-           "frames_dir": ...}    <- optional; see "Frames as they are made"
+           "frames_dir": ...,    <- optional; see "Frames as they are made"
+           "motion": ...,        <- optional; see "Moving avatars"
+           "motion_cache": ..., "motion_start": ...}
            runs inference, writes {"id":...,"status":"ok","output":...}\\n
            or {"id":...,"status":"error","msg":...}\\n
+
+Moving avatars
+A job that names a "motion" video is rendered over that footage instead of
+over the still image: frame i of the sentence is frame (motion_start + i) of
+the video, which repeats from the top when it runs out (it is expected to loop
+cleanly) with only the mouth replaced. Finding the face in every frame of it
+takes far longer than a sentence may, so it is done once and kept in
+"motion_cache"; {"id":..., "op": "prepare", "motion":..., "motion_cache":...}
+does just that part, ahead of the first sentence.
 
 Frames as they are made
 A job that names a "frames_dir" also gets its composited frames one UNet
@@ -55,9 +66,11 @@ else:
     # way): leave the importing process's streams alone.
     _PROTO = sys.stdout
 
+import concurrent.futures  # noqa: E402
 import json  # noqa: E402
 import pickle  # noqa: E402
 import subprocess  # noqa: E402
+import tempfile  # noqa: E402
 import traceback  # noqa: E402
 from collections import OrderedDict  # noqa: E402
 from typing import Any, List  # noqa: E402
@@ -75,6 +88,11 @@ from musetalk.utils.preprocessing import (  # noqa: E402
 )
 from musetalk.utils.utils import datagen, load_all_model  # noqa: E402
 from transformers import WhisperModel  # noqa: E402
+
+try:
+    from musetalk.utils.blending import face_seg, get_crop_box  # noqa: E402
+except ImportError:  # a clone without them: every frame goes through get_image
+    face_seg = get_crop_box = None
 
 FPS = 25
 EXTRA_MARGIN = 10
@@ -115,52 +133,141 @@ def _reply(obj: dict):
     _PROTO.flush()
 
 
-def _encode_video(frames, audio_path: str, output_path: str, fps: int = FPS) -> None:
+class _VideoWriter:
     """
-    Encode BGR frames + the audio track into an MP4 in ONE ffmpeg pass.
+    Encodes BGR frames + the audio track into an MP4 in ONE ffmpeg pass, as
+    the frames are made: by the time the last one exists the file is nearly
+    done, instead of the whole encode starting there and holding up the next
+    sentence.
 
-    Previously every frame was written to disk as a PNG, encoded to H.264,
-    and then that file was decoded and encoded a second time by the mux step
-    (which also re-ran with default quality, discarding the crf chosen for the
-    first pass). Frames are now piped raw into a single encode.
-
-    argv list, not a shell string: a path containing a space used to split
-    into two arguments, and os.system() ignored the exit code — a failed mux
-    still reported "ok" with no output file.
+    Frames are piped raw. argv list, not a shell string: a path containing a
+    space used to split into two arguments, and os.system() ignored the exit
+    code — a failed mux still reported "ok" with no output file.
 
     +faststart puts the index at the front so a browser can begin playback
     before the whole file has arrived.
     """
-    if not frames:
-        raise RuntimeError("No frames to encode")
-    h, w = frames[0].shape[:2]
-    # libx264 with yuv420p needs even dimensions.
-    pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-    cmd = [
-        "ffmpeg", "-y", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
-        "-i", audio_path,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-vf", f"{pad},format=yuv420p",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-        "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart",
-        output_path,
-    ]  # fmt: skip
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sys.stderr
-    )
+
+    def __init__(self, audio_path: str, output_path: str, fps: int = FPS) -> None:
+        self._audio, self._output, self._fps = audio_path, output_path, fps
+        self._proc: Any = None
+        self._size = (0, 0)
+        self._broken = False
+
+    def write(self, frame) -> None:
+        h, w = frame.shape[:2]
+        if self._proc is None:
+            self._size = (h, w)
+            # libx264 with yuv420p needs even dimensions.
+            pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
+                "-r", str(self._fps), "-i", "-",
+                "-i", self._audio,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-vf", f"{pad},format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                self._output,
+            ]  # fmt: skip
+            self._proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sys.stderr
+            )
+        if self._broken:
+            return
+        if (h, w) != self._size:
+            frame = cv2.resize(frame, (self._size[1], self._size[0]))
+        try:
+            self._proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+        except BrokenPipeError:
+            self._broken = True  # ffmpeg died early; finish() reports it
+
+    def finish(self) -> None:
+        if self._proc is None:
+            raise RuntimeError("No frames to encode")
+        try:
+            self._proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        rc = self._proc.wait()
+        if rc != 0 or not os.path.isfile(self._output):
+            raise RuntimeError(f"ffmpeg failed to encode the video (exit {rc})")
+
+    def abandon(self) -> None:
+        """Stop without a result. Safe after finish(), and if nothing began."""
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.kill()
+            self._proc.wait()
+
+
+def _encode_video(frames, audio_path: str, output_path: str, fps: int = FPS) -> None:
+    """Encode frames that are all in hand."""
+    writer = _VideoWriter(audio_path, output_path, fps)
     try:
         for frame in frames:
-            if frame.shape[:2] != (h, w):
-                frame = cv2.resize(frame, (w, h))
-            proc.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass  # ffmpeg died early; the return code below reports it
-    rc = proc.wait()
-    if rc != 0 or not os.path.isfile(output_path):
-        raise RuntimeError(f"ffmpeg failed to encode the video (exit {rc})")
+            writer.write(frame)
+        writer.finish()
+    finally:
+        writer.abandon()
+
+
+class _Avatar:
+    """
+    An avatar ready to be spoken with: per frame of its footage (one, for a
+    still image) the picture, the face box, the VAE latents of the face, and
+    the mask its mouth is blended back in with.
+    """
+
+    def __init__(self, coords, frames, latents, masks=None, loops=False) -> None:
+        self.coords, self.frames, self.latents = coords, frames, latents
+        self.masks = masks if masks is not None else [None] * len(frames)
+        # Footage that loops starts again from the top; a still image is the
+        # same either way.
+        self.loops = loops
+
+
+def _blend_mask(frame, box, fp):
+    """
+    The mask get_image() blends a mouth in with, and the region it covers.
+
+    It depends only on the avatar's own frame and face box, but get_image()
+    works it out (a neural network, and 16 ms on a GPU) again for every frame
+    it is given. Done once per avatar frame here. The arithmetic is
+    get_image()'s, so the result is the same picture.
+    """
+    from PIL import Image
+
+    (x, y, x1, y1) = box
+    (x_s, y_s, x_e, y_e), _ = get_crop_box([x, y, x1, y1], 1.5)
+    region = Image.fromarray(frame[:, :, ::-1]).crop((x_s, y_s, x_e, y_e))
+    inside = (x - x_s, y - y_s, x1 - x_s, y1 - y_s)
+    mask = Image.new("L", region.size, 0)
+    mask.paste(face_seg(region, mode="jaw", fp=fp).crop(inside), inside)
+    values = np.array(mask)
+    values[: int(values.shape[0] * 0.5)] = 0  # upper half of the face stays
+    blur = int(0.05 * region.size[0] // 2 * 2) + 1
+    return cv2.GaussianBlur(values, (blur, blur), 0), (x_s, y_s, x_e, y_e)
+
+
+def _blend(frame, mouth, box, mask, region):
+    """get_image() with its mask already in hand. Draws on `frame`."""
+    from PIL import Image
+
+    h, w = frame.shape[:2]
+    x, y, x1, y1 = box
+    x_s, y_s, x_e, y_e = region
+    # The region may hang over the edge of the picture; only what is inside
+    # it is touched.
+    left, top, right, bottom = max(0, x_s), max(0, y_s), min(w, x_e), min(h, y_e)
+    target = Image.fromarray(np.ascontiguousarray(frame[top:bottom, left:right]))
+    source = target.copy()
+    source.paste(Image.fromarray(np.ascontiguousarray(mouth)), (x - left, y - top))
+    part = mask[top - y_s : bottom - y_s, left - x_s : right - x_s]
+    target.paste(source, (0, 0), Image.fromarray(np.ascontiguousarray(part)))
+    frame[top:bottom, left:right] = np.asarray(target)
+    return frame
 
 
 def _prepare_avatar(image_path: str, coord_cache, vae):
@@ -209,11 +316,164 @@ def _prepare_avatar(image_path: str, coord_cache, vae):
     if not input_latent_list:
         raise RuntimeError("No valid face crops produced")
 
-    prepared = (coord_list, frame_list, input_latent_list)
+    prepared = _Avatar(coord_list, frame_list, input_latent_list)
     _avatar_cache[key] = prepared
     while len(_avatar_cache) > _AVATAR_CACHE_SIZE:
         _avatar_cache.popitem(last=False)
     return prepared
+
+
+# Prepared footage kept in memory. Far bigger than stills: ten seconds at
+# 512x768 is about 300 MB of frames.
+_MOTION_CACHE_SIZE = 3
+_motion_cache: "OrderedDict[tuple, _Avatar]" = OrderedDict()
+# Faces are looked for in batches of this many frames, each written out for
+# the detector (which reads files) and removed again.
+_DETECT_CHUNK = 32
+# Bump when what is stored changes.
+_MOTION_CACHE_VERSION = 1
+
+
+def _detect(frames):
+    """MuseTalk's face box for each frame; it only takes files."""
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for i, frame in enumerate(frames):
+            paths.append(os.path.join(tmp, f"{i:04d}.bmp"))
+            cv2.imwrite(paths[-1], frame)
+        return list(get_landmark_and_bbox(paths, 0)[0])
+
+
+def _find_faces(frames, last):
+    """
+    Face boxes for consecutive frames, searched for around *last*, the box of
+    the frame before them. The detector's cost is the area it searches, and a
+    presenter's face is a small part of the picture. Frames where the face has
+    left that area are searched whole.
+    """
+    missing = tuple(coord_placeholder)
+    if last is None:
+        return _detect(frames)
+    height, width = frames[0].shape[:2]
+    x1, y1, x2, y2 = (int(v) for v in last)
+    around = max(x2 - x1, y2 - y1)
+    left, top = max(0, x1 - around), max(0, y1 - around)
+    right, bottom = min(width, x2 + around), min(height, y2 + around)
+    found = [
+        box if tuple(box) == missing else (box[0] + left, box[1] + top, box[2] + left, box[3] + top)
+        for box in _detect([f[top:bottom, left:right] for f in frames])
+    ]
+    lost = [i for i, box in enumerate(found) if tuple(box) == missing]
+    if lost:
+        for i, box in zip(lost, _detect([frames[i] for i in lost])):
+            found[i] = box
+    return found
+
+
+def _steady_boxes(boxes):
+    """
+    Face boxes for every frame of a loop: gaps filled from their neighbours
+    and the detector's jitter averaged out, both across the loop's join. A box
+    that twitches by a pixel or two makes the whole mouth shiver.
+    """
+    n = len(boxes)
+    found = [i for i, b in enumerate(boxes) if tuple(b) != tuple(coord_placeholder)]
+    if len(found) < 0.8 * n:
+        raise RuntimeError(f"No face in {n - len(found)} of the motion video's {n} frames")
+    values = np.array([boxes[i] for i in found], dtype=np.float64)
+    at = np.arange(n)
+    filled = np.stack([np.interp(at, found, values[:, k], period=n) for k in range(4)], axis=1)
+    reach = min(3, (n - 1) // 2)
+    steady = np.mean([np.roll(filled, s, axis=0) for s in range(-reach, reach + 1)], axis=0)
+    return [tuple(int(round(v)) for v in box) for box in steady]
+
+
+def _prepare_motion(job, vae, fp) -> _Avatar:
+    """Everything a sentence needs of a motion video, from memory or disk if possible."""
+    path, cache = job["motion"], job.get("motion_cache")
+    st = os.stat(path)
+    key = (path, st.st_mtime_ns, st.st_size)
+    hit = _motion_cache.get(key)
+    if hit is not None:
+        _motion_cache.move_to_end(key)
+        return hit
+    if face_seg is None:
+        raise RuntimeError("this MuseTalk checkout is too old for moving avatars")
+
+    frames: List[Any] = []
+    capture = cv2.VideoCapture(path)
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        frames.append(frame)
+    capture.release()
+    if not frames:
+        raise RuntimeError("The motion video has no frames")
+
+    stamp = [_MOTION_CACHE_VERSION, st.st_size, len(frames)]
+    device = vae.vae.device
+    boxes = latents = masks = None
+    if cache and os.path.exists(cache):
+        try:
+            # Plain arrays only: nothing in the file is executed.
+            with np.load(cache, allow_pickle=False) as kept:
+                if kept["stamp"].tolist() == stamp:
+                    boxes = [tuple(int(v) for v in b) for b in kept["boxes"]]
+                    latents = list(torch.from_numpy(kept["latents"]).to(device).split(1))
+                    masks = [
+                        (kept[f"mask{i}"], tuple(int(v) for v in r))
+                        for i, r in enumerate(kept["regions"])
+                    ]
+        except Exception as e:
+            sys.stderr.write(f"WARN: ignoring unreadable motion cache: {e}\n")
+            boxes = None
+    if boxes is None:
+        raw: List[Any] = []
+        raw.extend(_find_faces(frames[:1], None))
+        for start in range(1, len(frames), _DETECT_CHUNK):
+            _check_cancelled(job)
+            last = next((b for b in reversed(raw) if tuple(b) != tuple(coord_placeholder)), None)
+            raw.extend(_find_faces(frames[start : start + _DETECT_CHUNK], last))
+        boxes, latents, masks = [], [], []
+        for (x1, y1, x2, y2), frame in zip(_steady_boxes(raw), frames):
+            _check_cancelled(job)
+            y2 = min(y2 + EXTRA_MARGIN, frame.shape[0])
+            boxes.append((x1, y1, x2, y2))
+            crop = cv2.resize(frame[y1:y2, x1:x2], (256, 256), interpolation=cv2.INTER_LANCZOS4)
+            latents.append(vae.get_latents_for_unet(crop))
+            masks.append(_blend_mask(frame, boxes[-1], fp))
+        if cache:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            partial = f"{cache}.{os.getpid()}.npz"
+            np.savez(
+                partial,
+                stamp=stamp,
+                boxes=np.array(boxes),
+                latents=torch.cat(latents).float().cpu().numpy(),
+                regions=np.array([r for _, r in masks]),
+                **{f"mask{i}": m for i, (m, _) in enumerate(masks)},
+            )
+            os.replace(partial, cache)
+
+    prepared = _Avatar(boxes, frames, latents, masks, loops=True)
+    _motion_cache[key] = prepared
+    while len(_motion_cache) > _MOTION_CACHE_SIZE:
+        _motion_cache.popitem(last=False)
+    return prepared
+
+
+def _decode(vae, latents):
+    """
+    vae.decode_latents(), with the conversion to 8-bit pixels done before the
+    picture leaves the GPU instead of on the CPU, a frame's worth of floats
+    at a time.
+    """
+    if not hasattr(vae, "scaling_factor"):
+        return vae.decode_latents(latents)
+    image = vae.vae.decode((latents / vae.scaling_factor).to(vae.vae.dtype)).sample
+    image = ((image.float() / 2 + 0.5).clamp(0, 1) * 255).round().to(torch.uint8)
+    return image.permute(0, 2, 3, 1).flip(-1).contiguous().cpu().numpy()  # RGB -> BGR
 
 
 def _load_face_restorer(mode: str, model_path: str, device):
@@ -296,9 +556,10 @@ def _run_job(job, vae, unet, pe, audio_processor, whisper, fp, timesteps, device
     output_path = job["output"]
 
     _check_cancelled(job)
-    coord_list, frame_list, input_latent_list = _prepare_avatar(
-        image_path, job.get("coord_cache"), vae
-    )
+    if job.get("motion"):
+        avatar = _prepare_motion(job, vae, fp)
+    else:
+        avatar = _prepare_avatar(image_path, job.get("coord_cache"), vae)
 
     # ── audio features ───────────────────────────────────────────────────────
     weight_dtype = unet.model.dtype
@@ -314,14 +575,18 @@ def _run_job(job, vae, unet, pe, audio_processor, whisper, fp, timesteps, device
         audio_padding_length_right=AUDIO_PAD_R,
     )
 
-    frame_list_cycle: List[Any] = frame_list + list(reversed(frame_list))  # type: ignore[operator]
-    coord_list_cycle: List[Any] = coord_list + list(reversed(coord_list))  # type: ignore[operator]
-    latent_list_cycle: List[Any] = input_latent_list + list(reversed(input_latent_list))
+    n_source = len(avatar.latents)
+    first = int(job.get("motion_start") or 0) % n_source if avatar.loops else 0
+    if avatar.loops:
+        order = [(first + i) % n_source for i in range(n_source)]
+    else:
+        # A still: its one frame, over and over.
+        order = list(range(n_source)) + list(reversed(range(n_source)))
 
     # ── UNet inference, blended batch by batch ───────────────────────────────
     gen = datagen(
         whisper_chunks=whisper_chunks,
-        vae_encode_latents=latent_list_cycle,
+        vae_encode_latents=[avatar.latents[i] for i in order],
         batch_size=BATCH_SIZE,
         delay_frame=0,
         device=device,
@@ -330,42 +595,66 @@ def _run_job(job, vae, unet, pe, audio_processor, whisper, fp, timesteps, device
     if frames_dir:
         os.makedirs(frames_dir, exist_ok=True)
 
-    # Each batch is composited as soon as it is generated, not after the
-    # whole sentence has been: the frames are the same and in the same order,
-    # but the first of them exist after one batch instead of after all of
-    # them — which is what lets a caller start showing the sentence early.
-    out_frames = []
-    generated = 0  # index into the avatar cycle; counts skipped frames too
+    writer = _VideoWriter(audio_path, output_path)
     seq = 0
-    for whisper_batch, latent_batch in gen:
-        _check_cancelled(job)
-        audio_feat = pe(whisper_batch)
-        latent_batch = latent_batch.to(dtype=weight_dtype)
-        pred = unet.model(latent_batch, timesteps, encoder_hidden_states=audio_feat).sample
+
+    def composite(pictures, offset) -> None:
+        nonlocal seq
         batch_frames = []
-        for res_frame in vae.decode_latents(pred):
-            i = generated
-            generated += 1
-            bbox = coord_list_cycle[i % len(coord_list_cycle)]
+        for k, res_frame in enumerate(pictures):
+            i = order[(offset + k) % len(order)]
             # .copy(), not deepcopy: an ndarray copy is all that is needed and
             # the cached source frame must not be drawn on.
-            ori = frame_list_cycle[i % len(frame_list_cycle)].copy()
-            x1, y1, x2, y2 = bbox
-            y2 = min(y2 + EXTRA_MARGIN, ori.shape[0])
+            ori = avatar.frames[i].copy()
+            x1, y1, x2, y2 = avatar.coords[i]
+            if not avatar.loops:  # footage has the margin in its boxes already
+                y2 = min(y2 + EXTRA_MARGIN, ori.shape[0])
             try:
                 res_frame = cv2.resize(res_frame.astype(np.uint8), (x2 - x1, y2 - y1))
             except Exception:
                 continue
-            combined = get_image(ori, res_frame, [x1, y1, x2, y2], mode="jaw", fp=fp)
+            box = [x1, y1, x2, y2]
+            if face_seg is None:
+                combined = get_image(ori, res_frame, box, mode="jaw", fp=fp)
+            else:
+                if avatar.masks[i] is None:
+                    avatar.masks[i] = _blend_mask(ori, box, fp)
+                combined = _blend(ori, res_frame, box, *avatar.masks[i])
             batch_frames.append(_restore(restorer, combined))
-        out_frames.extend(batch_frames)
         if frames_dir and batch_frames:
             _emit_frames(job.get("id"), frames_dir, seq, batch_frames)
             seq += 1
+        for frame in batch_frames:
+            writer.write(frame)
 
-    # ── assemble video ───────────────────────────────────────────────────────
-    _check_cancelled(job)
-    _encode_video(out_frames, audio_path, output_path)
+    # Each batch is composited as soon as it is generated, not after the
+    # whole sentence has been: the frames are the same and in the same order,
+    # but the first of them exist after one batch instead of after all of
+    # them — which is what lets a caller start showing the sentence early.
+    #
+    # Compositing is CPU work and runs beside the next batch's GPU work. One
+    # thread, and never more than one batch behind, so order is kept and a
+    # slow encoder holds the GPU back rather than filling memory.
+    generated = 0  # index into the avatar cycle; counts skipped frames too
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = None
+            for whisper_batch, latent_batch in gen:
+                _check_cancelled(job)
+                audio_feat = pe(whisper_batch)
+                latent_batch = latent_batch.to(dtype=weight_dtype)
+                pred = unet.model(latent_batch, timesteps, encoder_hidden_states=audio_feat).sample
+                pictures = _decode(vae, pred)
+                if pending is not None:
+                    pending.result()
+                pending = pool.submit(composite, pictures, generated)
+                generated += len(pictures)
+            if pending is not None:
+                pending.result()
+        _check_cancelled(job)
+        writer.finish()
+    finally:
+        writer.abandon()
 
 
 def _emit_frames(job_id, frames_dir: str, seq: int, frames) -> None:
@@ -456,6 +745,11 @@ def main():
         # its NEXT job and stay one result behind for the life of the process.
         job_id = job.get("id")
         try:
+            if job.get("op") == "prepare":
+                with torch.no_grad():
+                    _prepare_motion(job, vae, fp)
+                _reply({"id": job_id, "status": "ok"})
+                continue
             _run_job(job, vae, unet, pe, audio_processor, whisper, fp, timesteps, device, restorer)
             _reply({"id": job_id, "status": "ok", "output": job["output"]})
         except JobCancelled:

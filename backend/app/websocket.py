@@ -31,6 +31,8 @@ from app.services.llm import (
     LLMUnavailable,
     llm_service,
 )
+from app.services.motion import KINDS as MOTION_KINDS
+from app.services.motion import load_motion
 from app.services.speech_text import SpeechChunker, speakable
 from app.services.storage import storage_service
 from app.services.streaming_stt import streaming_stt
@@ -76,6 +78,21 @@ def _private_session_dir(session_id: str, data: Optional[dict]) -> Path:
     except OSError:
         pass
     return d
+
+
+def _footage(talking: Optional[str], pose: Optional[int]) -> dict:
+    """What animate() is told about a moving avatar; nothing for a still one."""
+    return {"motion_path": talking, "motion_start": pose or 0} if talking else {}
+
+
+def _audio_seconds(path: Path) -> float:
+    """Length of a synthesised sentence; 0 if it cannot be told."""
+    try:
+        import soundfile as sf
+
+        return float(sf.info(str(path)).duration)
+    except Exception:
+        return 0.0
 
 
 def _write_private_bytes(path: Path, data: bytes) -> None:
@@ -512,6 +529,8 @@ class ConnectionManager:
             "avatar_id": None,
             "avatar_image_key": None,
             "avatar_image_local": None,
+            # {"listening": path, "talking": path} for a moving avatar.
+            "avatar_motion": None,
             "voice_wav": None,
             "language": "en",
             "system_prompt": None,
@@ -757,6 +776,9 @@ class ConnectionManager:
                             meta = json.loads(meta)
                         except Exception:
                             meta = {}
+                    self.session_data[session_id]["avatar_motion"] = await self._resolve_motion(
+                        meta.get("motion")
+                    )
                     sp = meta.get("system_prompt")
                     if sp:
                         self.session_data[session_id]["system_prompt"] = sp
@@ -809,6 +831,49 @@ class ConnectionManager:
         data = await storage_service.download_file(avatar.s3_key)
         await asyncio.to_thread(_write_private_bytes, cache_path, data)
         return str(cache_path)
+
+    async def _resolve_motion(self, motion) -> Optional[dict]:
+        """
+        Local paths of a moving avatar's clips, or None — also when they
+        cannot be had: the avatar still has its picture, and that must not
+        cost the user the conversation.
+        """
+        if not isinstance(motion, dict):
+            return None
+        try:
+            paths = {}
+            for kind in MOTION_KINDS:
+                key = motion[kind]
+                # Keys are never reused, so a copy is never out of date.
+                cached = TMPDIR / "avatars" / key.replace("/", "_")
+                try:
+                    local = Path(storage_service.get_local_path(key))
+                    if local.exists():
+                        paths[kind] = str(local)
+                        continue
+                except (NotImplementedError, AttributeError):
+                    pass
+                if not cached.exists():
+                    cached.parent.mkdir(parents=True, exist_ok=True)
+                    data = await storage_service.download_file(key)
+                    await asyncio.to_thread(_write_private_bytes, cached, data)
+                paths[kind] = str(cached)
+        except Exception as e:
+            logger.warning(f"Moving avatar unavailable, using its picture: {e!r}")
+            return None
+        # Ahead of the first sentence, and without anyone waiting for it.
+        self._spawn_bg(self._prepare_motion(paths["talking"]))
+        return paths
+
+    async def _prepare_motion(self, talking: str) -> None:
+        # Only on a GPU, like warm(): on a CPU this is minutes of work that
+        # may never be needed.
+        if avatar_animator.device != "cuda":
+            return
+        try:
+            await avatar_animator.prepare_motion(talking)
+        except Exception as e:
+            logger.warning(f"Could not prepare the moving avatar: {e}")
 
     async def disconnect(self, session_id: str, websocket: Optional[WebSocket] = None):
         """
@@ -1084,6 +1149,7 @@ class ConnectionManager:
         clip: _StreamClip,
         avatar_image: str,
         audio: Path,
+        talking: Optional[str] = None,
     ) -> object:
         """
         Animate one sentence with its frames going onto `stream` as the
@@ -1108,7 +1174,10 @@ class ConnectionManager:
         rate = avatar_animator.lipsync_fps
         buffer_all = rate is None or rate < settings.AVATAR_FPS * PROGRESSIVE_FPS_MARGIN
         try:
-            handle = await stream.begin_clip(str(audio), clip, buffer_all=buffer_all)
+            pose = stream.next_pose() if talking else None
+            handle = await stream.begin_clip(
+                str(audio), clip, buffer_all=buffer_all, **({"pose": pose} if talking else {})
+            )
         except ClipDropped:
             return _DROPPED
         except Exception as e:
@@ -1137,6 +1206,7 @@ class ConnectionManager:
                     output_path=str(clip.path),
                     on_frames=handle.push,
                     report=report,
+                    **_footage(talking, pose),
                 )
         except BaseException:
             handle.abort()
@@ -1380,7 +1450,17 @@ class ConnectionManager:
 
         stream: Optional[AvatarStream] = None
         try:
-            stream = await AvatarStream.create(image)
+            motion = None
+            clips = data.get("avatar_motion")
+            if clips:
+                try:
+                    motion = await asyncio.to_thread(
+                        load_motion, clips["listening"], clips["talking"]
+                    )
+                except Exception as e:
+                    logger.warning(f"Moving avatar unreadable, using its picture: {e!r}")
+                    data["avatar_motion"] = None
+            stream = await AvatarStream.create(image, **({"motion": motion} if motion else {}))
             if not current():
                 await stream.close()
                 return
@@ -2575,8 +2655,12 @@ class ConnectionManager:
         """
         data = self.session_data.get(session_id, {})
         avatar_image = data.get("avatar_image_local")
+        talking: Optional[str] = (data.get("avatar_motion") or {}).get("talking")
         speaker_wav: Optional[str] = data.get("voice_wav")
         language: str = data.get("language", "en")
+        # Where the next sentence picks up a moving avatar's talking clip when
+        # it is sent as a file. On the stream, the stream knows.
+        clip_pose = 0
 
         await self.send_message(
             session_id,
@@ -2670,7 +2754,7 @@ class ConnectionManager:
             await audio_queue.put(None)
 
         async def animate_stage() -> None:
-            nonlocal sent_chunks
+            nonlocal sent_chunks, clip_pose
             # Only announce a TTS fallback once per turn — a notice on every
             # sentence would be noise.
             fallback_announced = False
@@ -2758,6 +2842,7 @@ class ConnectionManager:
                             _StreamClip(sent_chunks, sentence, tmp_video),
                             avatar_image,
                             tmp_audio,
+                            talking,
                         )
                         if outcome is _DROPPED:
                             continue
@@ -2774,12 +2859,16 @@ class ConnectionManager:
                             sent_chunks += 1
                             continue
 
+                    pose: Optional[int] = None
                     if duration_ms is None and not animated:
+                        if talking:
+                            pose = stream.next_pose() if stream is not None else clip_pose
                         with span("avatar.animate", **{"chunk": sent_chunks}):
                             await avatar_animator.animate(
                                 avatar_image_path=avatar_image,
                                 audio_path=str(tmp_audio),
                                 output_path=str(tmp_video),
+                                **_footage(talking, pose),
                             )
 
                     # Decided per clip, at the moment it is ready — but only
@@ -2803,7 +2892,9 @@ class ConnectionManager:
                         clip = _StreamClip(sent_chunks, sentence, tmp_video)
                         try:
                             with span("webrtc.enqueue", **{"chunk": sent_chunks}):
-                                duration_ms = await stream.enqueue_clip(str(tmp_video), clip)
+                                duration_ms = await stream.enqueue_clip(
+                                    str(tmp_video), clip, **({"pose": pose} if talking else {})
+                                )
                         except ClipDropped:
                             # Flushed while it was being prepared: the user
                             # interrupted. Not to be played by either route.
@@ -2847,6 +2938,9 @@ class ConnectionManager:
                             )
                     else:
                         self._url_turns.add(session_id)
+                        if talking:
+                            seconds = await asyncio.to_thread(_audio_seconds, tmp_audio)
+                            clip_pose = (pose or 0) + round(seconds * settings.AVATAR_FPS)
                         video_url = await self._upload_clip(session_id, sent_chunks, tmp_video)
                         await self._url_clip_may_follow(session_id)
                         by_url = {

@@ -90,6 +90,10 @@ class AvatarAnimator:
         self._worker_stderr_path: Optional[Path] = None
         # The in-flight worker start, shared by every caller waiting on it.
         self._worker_start: Optional[asyncio.Task] = None
+        # Talking clips the worker has ready: path -> pid of that worker.
+        self._motion_ready: dict[str, int] = {}
+        # Clips that worker could not use: path -> (pid, why).
+        self._motion_refused: dict[str, tuple[int, str]] = {}
         # Set when a start fails; suppresses further attempts for a while.
         self._worker_failed_at: Optional[float] = None
         self._worker_failure: Optional[str] = None
@@ -491,9 +495,11 @@ class AvatarAnimator:
         output_path: str,
         coord_cache: Optional[str],
         on_frames: Optional[Callable[[Any], Awaitable[None]]] = None,
+        extra: Optional[dict] = None,
     ) -> str:
         """
-        Send one job to the persistent worker and await its result.
+        Send one job to the persistent worker and await its result. `extra`
+        is merged into the job (see "Moving avatars" in musetalk_worker.py).
 
         Cancellation-safe. If the caller is cancelled while waiting — the
         user spoke over the avatar — the lock is released but the worker is
@@ -518,6 +524,7 @@ class AvatarAnimator:
                 "output": str(Path(output_path).resolve()),
                 "coord_cache": coord_cache,
                 "cancel_file": str(cancel_file),
+                **(extra or {}),
             }
             # Only when somebody wants the frames as they are made. Without
             # this key the worker writes and says nothing extra.
@@ -671,6 +678,8 @@ class AvatarAnimator:
         cache_key: Optional[str] = None,
         on_frames: Optional[Callable[[Any], Awaitable[None]]] = None,
         report: Optional[dict] = None,
+        motion_path: Optional[str] = None,
+        motion_start: int = 0,
     ) -> str:
         """
         Animate avatar with audio. Returns path to the generated video.
@@ -683,6 +692,10 @@ class AvatarAnimator:
         them, before the video file exists. It is never called when the
         still image is what gets produced, so a caller counts on the returned
         file and treats the frames as a head start.
+
+        `motion_path` is a moving avatar's talking clip: the sentence is
+        rendered over it, from frame `motion_start`, instead of over the
+        still. MuseTalk only; the other engines use the image.
         """
         if not self._initialised:
             await self.initialize()
@@ -695,7 +708,12 @@ class AvatarAnimator:
         try:
             if self.engine == "musetalk":
                 return await self._animate_musetalk(
-                    avatar_image_path, audio_path, output_path, on_frames
+                    avatar_image_path,
+                    audio_path,
+                    output_path,
+                    on_frames,
+                    motion_path,
+                    motion_start,
                 )
             elif self.engine == "flashhead":
                 return await self._worker_infer(
@@ -757,6 +775,8 @@ class AvatarAnimator:
         audio_path: str,
         output_path: str,
         on_frames: Optional[Callable[[Any], Awaitable[None]]] = None,
+        motion_path: Optional[str] = None,
+        motion_start: int = 0,
     ) -> str:
         """Run MuseTalk via persistent worker (models stay loaded between calls)."""
         musetalk_dir: Path = self._musetalk_dir  # type: ignore[assignment]
@@ -766,10 +786,74 @@ class AvatarAnimator:
         coord_cache = str(musetalk_dir / "results" / "coords" / f"{avatar_id}.pkl")
         os.makedirs(os.path.dirname(coord_cache), exist_ok=True)
 
-        await self._worker_infer(avatar_path, audio_path, output_path, coord_cache, on_frames)
+        extra = None
+        if motion_path:
+            # Waited for here, under its own generous limit: if this clip has
+            # not been prepared yet the job would spend its whole time
+            # allowance on that and be killed.
+            # Shielded: interrupting the avatar must not release the worker
+            # while it is still busy with this, or the next job — anyone's —
+            # times out behind it and takes the worker down.
+            await asyncio.shield(self.prepare_motion(motion_path))
+            extra = {**self._motion_job(motion_path), "motion_start": motion_start}
+
+        await self._worker_infer(
+            avatar_path, audio_path, output_path, coord_cache, on_frames, extra
+        )
 
         logger.info(f"MuseTalk animation done: {output_path}")
         return output_path
+
+    def _motion_job(self, motion_path: str) -> dict:
+        path = Path(motion_path).resolve()
+        name = hashlib.md5(str(path).encode()).hexdigest()
+        cache = self._musetalk_dir / "results" / "motion" / f"{name}.npz"  # type: ignore[operator]
+        return {"motion": str(path), "motion_cache": str(cache)}
+
+    # Finding the face in every frame of a clip: seconds on a GPU, but a
+    # first run on a busy one can take a minute or more.
+    _MOTION_PREPARE_SECS = 300
+
+    async def prepare_motion(self, motion_path: str) -> None:
+        """
+        Have the worker get a talking clip ready ahead of the first sentence.
+        Does nothing when it is ready, or for an engine that does not use it.
+        Raises if the clip cannot be used (no face in it, say).
+        """
+        if not self._initialised:
+            await self.initialize()
+        if self.engine != "musetalk":
+            return
+        async with self._worker_lock:
+            proc = await self._ensure_worker()
+            # Per worker process: a new one has nothing in memory.
+            ready = self._motion_ready
+            if ready.get(motion_path) == proc.pid:
+                return
+            pid, why = self._motion_refused.get(motion_path, (None, ""))
+            if pid == proc.pid:
+                # Searching it again for every sentence would only hold up
+                # everybody else's.
+                raise RuntimeError(why)
+            job_id = uuid.uuid4().hex
+            job = {"id": job_id, "op": "prepare", **self._motion_job(motion_path)}
+            try:
+                proc.stdin.write((json.dumps(job) + "\n").encode())
+                await proc.stdin.drain()
+                result = await asyncio.wait_for(
+                    self._read_result(proc, job_id), timeout=self._MOTION_PREPARE_SECS
+                )
+            except asyncio.CancelledError:
+                raise  # the work carries on; its late result is discarded by id
+            except (asyncio.TimeoutError, EOFError, OSError) as e:
+                _kill(proc)
+                self._worker_proc = None
+                raise RuntimeError(f"Preparing the moving avatar failed: {e!r}") from e
+            if result["status"] != "ok":
+                why = result.get("msg", "Unknown worker error")
+                self._motion_refused[motion_path] = (proc.pid, why)
+                raise RuntimeError(why)
+            ready[motion_path] = proc.pid
 
     # ── LiveAvatar ────────────────────────────────────────────────────────────
 

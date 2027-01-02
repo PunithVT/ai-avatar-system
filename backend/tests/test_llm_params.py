@@ -213,7 +213,10 @@ async def _openai_requests(monkeypatch, model, base_url=None, effort="", provide
     return whole
 
 
-@pytest.mark.parametrize("model", ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.1"])
+@pytest.mark.parametrize(
+    "model",
+    ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.1", "gpt-6-luna", "ft:gpt-6-luna:x"],
+)
 async def test_openai_reasoning_models_get_the_parameters_they_accept(monkeypatch, model):
     sent = await _openai_requests(monkeypatch, model)
     assert sent == {
@@ -237,6 +240,7 @@ async def test_the_gpt_5_chat_variants_are_not_sent_an_effort(monkeypatch):
     [
         ("gpt-4o", None, "openai"),
         ("gpt-4o-mini", None, "openai"),
+        ("gpt-4.1", None, "openai"),
         # Someone else's server, whatever its model is called.
         ("gpt-5", "http://localhost:8080/v1", "openai"),
         ("llama3.2", None, "ollama"),

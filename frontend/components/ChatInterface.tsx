@@ -683,6 +683,7 @@ export function ChatInterface({ avatarId, resumeSessionId, onStartNew }: ChatInt
           videoRef={videoRef}
           preloadRef={preloadRef}
           avatarImageUrl={avatarImageUrl}
+          idleVideoUrl={avatar?.idle_video_url || null}
           streamRef={streamRef}
           showVideo={player.clipOnScreen}
           streamLive={player.streamOnScreen}

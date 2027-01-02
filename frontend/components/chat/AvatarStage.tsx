@@ -12,7 +12,7 @@ export const CHAT_LANGUAGES = [
 ]
 
 /** The still shown whenever neither a clip nor the live stream is on screen. */
-function IdleAvatar({ imageUrl }: { imageUrl: string | null }) {
+function IdleAvatar({ imageUrl, videoUrl }: { imageUrl: string | null; videoUrl: string | null }) {
   if (!imageUrl) {
     return (
       <div className="absolute inset-0 flex flex-col items-center justify-center gap-4">
@@ -25,10 +25,23 @@ function IdleAvatar({ imageUrl }: { imageUrl: string | null }) {
   }
   return (
     <div className="absolute inset-0 flex items-center justify-center bg-gray-25">
-      {/* A plain <img>: the source is a user upload on the API host, already
-          sized by the backend, so next/image's optimizer adds a hop for nothing. */}
-      {/* eslint-disable-next-line @next/next/no-img-element */}
+      {videoUrl ? (
+        <video
+          key={videoUrl}
+          src={videoUrl}
+          className="relative z-10 h-full w-full object-contain"
+          autoPlay
+          loop
+          muted
+          playsInline
+          aria-label="Avatar, listening"
+        />
+      ) : (
+      /* A plain <img>: the source is a user upload on the API host, already
+          sized by the backend, so next/image's optimizer adds a hop for nothing. */
+      /* eslint-disable-next-line @next/next/no-img-element */
       <img src={imageUrl} alt="Avatar, idle" className="relative z-10 h-full w-full object-cover" />
+      )}
       <div className="absolute bottom-3 left-3 z-30 flex items-center gap-1.5 rounded-full border border-white/15 bg-ink/70 px-2.5 py-1 backdrop-blur-sm">
         <span className="h-1.5 w-1.5 animate-pulse-soft rounded-full bg-success-500" />
         <span className="font-mono text-eyebrow uppercase text-gray-25">Idle</span>
@@ -43,6 +56,8 @@ interface Props {
   /** The element the WebRTC stream plays in. Unused on the clip transport. */
   streamRef: RefObject<HTMLVideoElement | null>
   avatarImageUrl: string | null
+  /** A moving avatar's listening clip, shown instead of the still. */
+  idleVideoUrl?: string | null
   /** A clip is on screen. */
   showVideo: boolean
   /**
@@ -80,7 +95,7 @@ const STATUS_DOT: Record<SocketStatus, string> = {
 
 /** The video panel: avatar, processing overlay and the controls under it. */
 export function AvatarStage({
-  videoRef, preloadRef, streamRef, avatarImageUrl, showVideo, streamLive, isSpeaking, transport,
+  videoRef, preloadRef, streamRef, avatarImageUrl, idleVideoUrl = null, showVideo, streamLive, isSpeaking, transport,
   isProcessing, statusMsg, connectionStatus, stalled, onReconnect, onStartNew, audioBlocked,
   onEnableAudio, language, onLanguageChange, muted, onToggleMute, onShowShortcuts,
 }: Props) {
@@ -89,16 +104,21 @@ export function AvatarStage({
   // speaking ring off mid-reply the way it does between clips.
   const showRing = isSpeaking && (streamLive || !isProcessing)
   const pictureOnScreen = showVideo || streamLive
+  // A moving avatar is shown from the thighs up with its hands in view:
+  // filling a wide panel with that would leave only the chest. It gets a
+  // taller panel and is never cropped.
+  const moving = Boolean(idleVideoUrl)
+  const fit = moving ? 'object-contain' : 'object-cover'
 
   return (
     <div className="card flex flex-col rounded-2xl p-4">
-      <div className={`relative aspect-video w-full overflow-hidden rounded-xl bg-gray-25 ${showRing ? 'speaking-ring' : ''}`}>
+      <div className={`relative ${moving ? 'h-[min(58vh,48rem)]' : 'aspect-video'} w-full overflow-hidden rounded-xl bg-gray-25 ${showRing ? 'speaking-ring' : ''}`}>
         {/* Idle still: always mounted, faded out while a clip or the stream shows. */}
         <div
           className="absolute inset-0 transition-opacity duration-500"
           style={{ opacity: pictureOnScreen ? 0 : 1, zIndex: pictureOnScreen ? 0 : 5 }}
         >
-          <IdleAvatar imageUrl={avatarImageUrl} />
+          <IdleAvatar imageUrl={avatarImageUrl} videoUrl={idleVideoUrl} />
         </div>
 
         {/* The WebRTC stream, when that transport is live. A separate element
@@ -108,7 +128,7 @@ export function AvatarStage({
             the very first frame can never be audible ahead of that hook. */}
         <video
           ref={streamRef}
-          className="absolute inset-0 h-full w-full object-cover transition-opacity duration-500"
+          className={`absolute inset-0 h-full w-full ${fit} transition-opacity duration-500`}
           style={{ opacity: streamLive ? 1 : 0, zIndex: streamLive ? 5 : 0 }}
           playsInline
           muted
@@ -120,7 +140,7 @@ export function AvatarStage({
             here sets them, so the two cannot disagree. */}
         <video
           ref={videoRef}
-          className="absolute inset-0 h-full w-full object-cover transition-opacity duration-500"
+          className={`absolute inset-0 h-full w-full ${fit} transition-opacity duration-500`}
           style={{ opacity: showVideo ? 1 : 0, zIndex: showVideo ? 6 : 0 }}
           playsInline
           aria-label="Avatar video"

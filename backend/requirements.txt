@@ -43,6 +43,11 @@ aioboto3==15.5.0
 
 # WebSocket
 websockets==17.4
+# PyAV: decodes every uploaded recording (app/media_safety.py), and is shared
+# by aiortc and faster-whisper, whose own ranges are open. Pinned because 19.2
+# removed av.open()'s `metadata_errors` argument, which that decoder passes:
+# on a fresh install every voice message and voice clone failed.
+av==18.1.1
 # WebRTC media delivery (MEDIA_TRANSPORT=webrtc; off by default). Pure-Python
 # stack; shares PyAV with faster-whisper and resolves to the same version.
 aiortc==1.18.1

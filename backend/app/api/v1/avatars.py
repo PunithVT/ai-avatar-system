@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import tempfile
 import uuid
@@ -15,8 +16,10 @@ from app.database import get_db
 from app.models import Avatar, User
 from app.schemas import AvatarMetadataUpdate, AvatarRename, AvatarResponse
 from app.services.avatar_processor import InvalidImageError, avatar_processor
+from app.services.motion import InvalidMotionError, normalize_clip
 from app.services.storage import storage_service
 from app.uploads import read_capped
+from app.user_limits import ConcurrentLimit
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -47,9 +50,38 @@ async def _avatar_response(avatar: Avatar) -> AvatarResponse:
         )
     else:
         thumbnail_url = image_url
+    idle_video_url = None
+    motion = _metadata(avatar).get("motion")
+    if motion:
+        idle_video_url = await storage_service.serving_url(motion["listening"], _IMAGE_URL_TTL_SECS)
     return AvatarResponse.model_validate(avatar).model_copy(
-        update={"image_url": image_url, "thumbnail_url": thumbnail_url}
+        update={
+            "image_url": image_url,
+            "thumbnail_url": thumbnail_url,
+            "idle_video_url": idle_video_url,
+        }
     )
+
+
+def _metadata(avatar: Avatar) -> dict:
+    meta = avatar.avatar_metadata or {}
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+async def _own_avatar(avatar_id: str, db: AsyncSession, user: User) -> Avatar:
+    _validate_uuid(avatar_id)
+    result = await db.execute(select(Avatar).where(Avatar.id == avatar_id))
+    avatar = result.scalar_one_or_none()
+    if not avatar:
+        raise HTTPException(status_code=404, detail="Avatar not found")
+    if avatar.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorised to modify this avatar")
+    return avatar
 
 
 def _validate_uuid(avatar_id: str) -> None:
@@ -254,6 +286,90 @@ async def set_avatar_voice(
         raise HTTPException(status_code=500, detail="Failed to update avatar voice")
 
 
+# Each of these decodes and encodes two videos.
+_motion_limit = ConcurrentLimit(1)
+
+
+def _motion_prefix(avatar: Avatar) -> str:
+    return f"avatars/{avatar.id}/motion/"
+
+
+@router.put("/{avatar_id}/motion", response_model=AvatarResponse)
+async def set_avatar_motion(
+    avatar_id: str,
+    listening: UploadFile = File(...),
+    talking: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_current_user),
+):
+    """
+    Make an avatar move: a clip of it listening and one of it talking.
+
+    Both should begin and end in the same pose, so that they loop and follow
+    each other without a visible cut. Replaces any clips the avatar had.
+    """
+    await _own_avatar(avatar_id, db, current_user)
+    # As in upload_avatar: this takes a while, and the pool is shared.
+    await db.commit()
+
+    with _motion_limit.slot(current_user.id):
+        # Talking first: it decides the size, and the other is fitted to it.
+        prepared = {}
+        size = None
+        for kind, upload in (("talking", talking), ("listening", listening)):
+            data = await read_capped(
+                upload, settings.MAX_MOTION_UPLOAD_SIZE, what=f"The {kind} video"
+            )
+            try:
+                clip, info = await asyncio.to_thread(normalize_clip, data, size)
+            except InvalidMotionError as e:
+                raise HTTPException(status_code=400, detail=f"The {kind} video: {e}")
+            size = (info["width"], info["height"])
+            prepared[kind] = clip
+
+        # Never the same name twice: browsers, the CDN and the lip-sync
+        # worker all keep copies.
+        version = uuid.uuid4().hex[:12]
+        keys = {kind: f"avatars/{avatar_id}/motion/{version}_{kind}.mp4" for kind in prepared}
+        for kind, clip in prepared.items():
+            await storage_service.upload_file(clip, keys[kind], content_type="video/mp4")
+
+        avatar = await _own_avatar(avatar_id, db, current_user)
+        existing = _metadata(avatar)
+        avatar.avatar_metadata = {**existing, "motion": keys}
+        await db.commit()
+        await db.refresh(avatar)
+
+    await _forget_clips(existing.get("motion"))
+    logger.info(f"Avatar {avatar_id} now moves ({size[0]}x{size[1]})")
+    return await _avatar_response(avatar)
+
+
+@router.delete("/{avatar_id}/motion", response_model=AvatarResponse)
+async def remove_avatar_motion(
+    avatar_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_current_user),
+):
+    """Go back to the still picture."""
+    avatar = await _own_avatar(avatar_id, db, current_user)
+    existing = _metadata(avatar)
+    avatar.avatar_metadata = {k: v for k, v in existing.items() if k != "motion"}
+    await db.commit()
+    await db.refresh(avatar)
+    await _forget_clips(existing.get("motion"))
+    return await _avatar_response(avatar)
+
+
+async def _forget_clips(motion: Optional[dict]) -> None:
+    """Delete clips no row points at any more. Best effort."""
+    for key in (motion or {}).values():
+        try:
+            await storage_service.delete_file(key)
+        except Exception as e:
+            logger.warning(f"Could not delete {key}: {e}")
+
+
 @router.patch("/{avatar_id}/metadata", response_model=AvatarResponse)
 async def update_avatar_metadata(
     avatar_id: str,
@@ -364,6 +480,7 @@ async def delete_avatar(
     try:
         await storage_service.delete_file(avatar.s3_key)
         await storage_service.delete_file(avatar.s3_key.replace("image.jpg", "thumbnail.jpg"))
+        await storage_service.delete_prefix(_motion_prefix(avatar))
         # The sessions cascaded away with the row; their generated clips are
         # storage objects, which no cascade reaches.
         for sid in session_ids:
