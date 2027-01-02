@@ -121,3 +121,9 @@ async def test_a_token_seeds_the_account_it_belongs_to(seeder):
     )
     seed("--token", login.json()["access_token"])
     assert len(_names_seen_by(browser, "t@example.com", "correct-horse")) == 3
+
+
+async def test_an_invalid_token_is_reported_and_seeds_nothing(seeder):
+    seed, _ = seeder
+    with pytest.raises(SystemExit, match=r"Could not authenticate \(401\)"):
+        seed("--token", "not-a-valid-token")
