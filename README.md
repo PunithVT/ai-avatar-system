@@ -69,7 +69,7 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 - ⚡ **Token-streaming pipeline** — the LLM streams live tokens while TTS + lip-sync run per sentence; the first video chunk plays before the model finishes its reply
 - ✋ **Barge-in** — speak (or hit stop) mid-reply and the avatar yields instantly, like a real conversation
 - 🔒 **Local mode** — local storage, local Whisper, local LLM via Ollama, and a [local voice](#-voice-cloning) (`TTS_PROVIDER=supertonic`; the default voice is Microsoft's online Edge TTS)
-- 🔌 **Multi-LLM** — Claude (with prompt caching), GPT-4o, or any local model via Ollama / vLLM / LM Studio
+- 🔌 **Multi-LLM** — Claude (with prompt caching), GPT-6, or any local model via Ollama / vLLM / LM Studio
 - 🚀 **AWS GPU deployment** — one-command deploy to `g5.xlarge` for true real-time (~30 FPS)
 - 🏗️ **Production-grade** — JWT + httpOnly-cookie auth, per-user rate limiting, Postgres + Alembic, S3/CloudFront, Prometheus, CI, a real test suite — the only project in this niche you can ship as a product, not just a demo
 
@@ -135,7 +135,7 @@ AvatarAI is an open-source, production-ready platform for building **photorealis
 
 | Category | Details |
 |---|---|
-| 🤖 **LLM Backends** | Claude (prompt-cached) · GPT-4o · **Ollama / vLLM / LM Studio (local, free)** |
+| 🤖 **LLM Backends** | Claude (prompt-cached) · GPT-6 · **Ollama / vLLM / LM Studio (local, free)** |
 | 🎤 **Voice Cloning** | Record 10–60 s → Chatterbox Multilingual zero-shot cloning. Optional: [needs an install without MuseTalk](#-voice-cloning) |
 | 🗣️ **Speech-to-Text** | Whisper (`faster-whisper`, CUDA) · optional streaming recognizer (sherpa-onnx) with a running transcript |
 | 🎬 **Lip-Sync Video** | MuseTalk V1.5 persistent worker (30 FPS on GPU) · optional GFPGAN restore · FFmpeg fallback (CPU) |
@@ -260,7 +260,7 @@ bash scripts/generate_secrets.sh     # fills in SECRET_KEY and JWT_SECRET_KEY
 ```
 
 Open `.env` in an editor and set `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`
-together with `LLM_PROVIDER=openai` and a model such as `LLM_MODEL=gpt-4o`).
+together with `LLM_PROVIDER=openai` and a model such as `LLM_MODEL=gpt-6-luna`).
 Then start everything:
 
 ```bash
@@ -961,7 +961,7 @@ Key `.env` variables:
 ```bash
 # LLM
 LLM_PROVIDER=anthropic            # anthropic | openai | ollama (local & free)
-LLM_MODEL=claude-sonnet-5-5       # or gpt-4o · llama3.1 · qwen2.5 …
+LLM_MODEL=claude-sonnet-5-5       # or gpt-6-luna · llama3.1 · qwen2.5 …
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_BASE_URL=                  # e.g. http://localhost:11434/v1 for Ollama / vLLM / LM Studio
 
@@ -1023,7 +1023,7 @@ is taken literally, and the app refuses it.
 ### AI / ML
 | Model | Purpose |
 |---|---|
-| Claude / GPT-4o / Ollama (local) | LLM conversation |
+| Claude / GPT-6 / Ollama (local) | LLM conversation |
 | Whisper (`faster-whisper`) | Speech-to-text |
 | Edge TTS → gTTS | Default voices: free, no GPU |
 | Chatterbox Multilingual (Resemble AI) | Optional: zero-shot voice cloning, 23 languages (without MuseTalk) |

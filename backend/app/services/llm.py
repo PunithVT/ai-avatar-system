@@ -60,8 +60,9 @@ _HTTP_LIMITS = httpx.Limits(
     max_connections=1000, max_keepalive_connections=100, keepalive_expiry=120
 )
 
-# OpenAI models that reason before answering, by name (fine-tunes included).
-_OPENAI_REASONING_RE = re.compile(r"^(?:ft:)?(?:o\d|gpt-5)")
+# OpenAI models that reason before answering, by name (fine-tunes included):
+# the o-series, and GPT-5 and every later generation.
+_OPENAI_REASONING_RE = re.compile(r"^(?:ft:)?(?:o\d|gpt-(?:[5-9]|\d{2,}))")
 
 # Thinking budget for the models that still take one (see _is_legacy_claude).
 # Current models size their own thinking and are steered with `effort`.
