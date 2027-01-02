@@ -3,6 +3,7 @@
 | File | What it shows |
 |---|---|
 | `chat.webp`, `home.webp`, `avatars.webp`, `voice.webp`, `history.webp`, `settings.webp` | Screenshots of the real app |
+| `social-preview.png` | The repository's link preview (GitHub → Settings → Social preview); the app's own is `frontend/app/opengraph-image.png` |
 | `lipsync-demo.gif`, `moving-avatar-demo.mp4` | A moving avatar speaking a sentence, without and with sound |
 
 Everything here is real output: the screenshots are of the app running against

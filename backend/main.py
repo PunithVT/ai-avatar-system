@@ -43,7 +43,7 @@ if settings.SENTRY_DSN:
             dsn=settings.SENTRY_DSN,
             traces_sample_rate=0.1 if settings.ENVIRONMENT == "production" else 1.0,
             environment=settings.ENVIRONMENT,
-            release="avatar-system@2.0.0",
+            release="avatar-system@1.0.0",
         )
         logger.info("Sentry initialized successfully")
     except Exception as e:
@@ -162,7 +162,7 @@ async def _warm_models() -> None:
 app = FastAPI(
     title="AI Avatar System API",
     description="Real-time AI Avatar conversation system with lip-sync animation and voice cloning",
-    version="2.0.0",
+    version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.DEBUG else None,
     redoc_url="/redoc" if settings.DEBUG else None,
@@ -230,7 +230,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 async def root():
     return {
         "name": "AI Avatar System API",
-        "version": "2.0.0",
+        "version": "1.0.0",
         "status": "running",
         "environment": settings.ENVIRONMENT,
     }
